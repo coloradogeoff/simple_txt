@@ -1,0 +1,2293 @@
+mod design;
+#[cfg(target_os = "macos")]
+mod finder;
+mod markdown;
+use design::{Appearance, Icon, Palette};
+use eframe::egui::{
+    self, Color32, FontId, Id, Key, KeyboardShortcut, Modifiers, RichText, TextEdit, Vec2,
+    text::{CCursor, CCursorRange},
+};
+use std::{path::PathBuf, process::ExitCode};
+use txt::FileState;
+
+const EDITOR: &str = "document";
+#[derive(Clone)]
+enum Action {
+    New,
+    Open(Option<PathBuf>),
+    Close,
+    Quit,
+}
+struct Document {
+    preview: bool,
+    id: u64,
+    text: String,
+    file: Option<FileState>,
+    dirty: bool,
+    read_only: bool,
+    pending_selection: Option<std::ops::Range<usize>>,
+    selection: std::ops::Range<usize>,
+    words: usize,
+    lines: usize,
+}
+impl Document {
+    fn blank(id: u64, read_only: bool) -> Self {
+        Self {
+            id,
+            preview: false,
+            text: String::new(),
+            file: None,
+            dirty: false,
+            read_only,
+            pending_selection: Some(0..0),
+            selection: 0..0,
+            words: 0,
+            lines: 1,
+        }
+    }
+    fn name(&self) -> String {
+        self.file
+            .as_ref()
+            .and_then(|f| f.path.file_name())
+            .map_or_else(
+                || format!("Untitled {}", self.id),
+                |name| name.to_string_lossy().into_owned(),
+            )
+    }
+}
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct RecentFiles {
+    paths: Vec<PathBuf>,
+}
+impl RecentFiles {
+    fn record(&mut self, path: PathBuf) {
+        self.paths.retain(|p| p != &path);
+        self.paths.insert(0, path);
+        self.paths.truncate(10);
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct DisplayPreferences {
+    check_spelling: bool,
+    appearance: Appearance,
+    sidebar_visible: bool,
+    wrap: bool,
+    columns: usize,
+    font_size: f32,
+}
+impl Default for DisplayPreferences {
+    fn default() -> Self {
+        Self {
+            check_spelling: true,
+            appearance: Appearance::System,
+            sidebar_visible: true,
+            wrap: true,
+            columns: 72,
+            font_size: 16.0,
+        }
+    }
+}
+struct RenameDialog {
+    name: String,
+    select_stem: bool,
+    error: Option<String>,
+}
+
+struct App {
+    rename: Option<RenameDialog>,
+    check_spelling: bool,
+    #[cfg(target_os = "macos")]
+    spelling: finder::Spelling,
+    document: Document,
+    other_documents: Vec<Document>,
+    next_id: u64,
+    open_read_only: bool,
+    recent: RecentFiles,
+    closing: bool,
+    quit_discarded: std::collections::HashSet<u64>,
+    wrap: bool,
+    columns: usize,
+    font_size: f32,
+    force_preview: bool,
+    appearance: Appearance,
+    last_appearance: Option<Appearance>,
+    sidebar_visible: bool,
+    text_options_open: bool,
+    show_replace: bool,
+    find_open: bool,
+    query: String,
+    replacement: String,
+    matches: Vec<std::ops::Range<usize>>,
+    match_index: usize,
+    search_dirty: bool,
+    case_sensitive: bool,
+    pending: Option<Action>,
+    error: Option<String>,
+    message: String,
+    help: bool,
+    goto_open: bool,
+    goto: String,
+    focus: bool,
+    preview_cache: markdown::Cache,
+    title_dirty: bool,
+}
+impl App {
+    fn new(path: Option<PathBuf>, columns: usize, read_only: bool, preview: bool) -> Self {
+        let mut app = Self {
+            #[cfg(target_os = "macos")]
+            spelling: Default::default(),
+            document: Document {
+                preview,
+                ..Document::blank(1, read_only)
+            },
+            other_documents: vec![],
+            next_id: 2,
+            open_read_only: read_only,
+            recent: RecentFiles::default(),
+            closing: false,
+            quit_discarded: Default::default(),
+            wrap: true,
+            columns,
+            font_size: 16.0,
+            force_preview: preview,
+            check_spelling: true,
+            appearance: Appearance::System,
+            sidebar_visible: true,
+            last_appearance: None,
+            text_options_open: false,
+            show_replace: false,
+            find_open: false,
+            query: String::new(),
+            replacement: String::new(),
+            matches: vec![],
+            match_index: 0,
+            search_dirty: false,
+            case_sensitive: false,
+            rename: None,
+            pending: None,
+            error: None,
+            message: "Ready".into(),
+            help: false,
+            goto_open: false,
+            goto: String::new(),
+            focus: true,
+            preview_cache: markdown::Cache::default(),
+            title_dirty: true,
+        };
+        if let Some(path) = path {
+            app.load(path);
+        }
+        app
+    }
+    fn restore_recent(&mut self, storage: Option<&dyn eframe::Storage>) {
+        if let Some(storage) = storage {
+            let prefs: DisplayPreferences =
+                eframe::get_value(storage, "display-preferences").unwrap_or_default();
+            self.check_spelling = prefs.check_spelling;
+            self.appearance = prefs.appearance;
+            self.sidebar_visible = prefs.sidebar_visible;
+            self.wrap = prefs.wrap;
+            self.columns = prefs.columns.clamp(20, 240);
+            self.font_size = if prefs.font_size.is_finite() {
+                prefs.font_size.clamp(10.0, 32.0)
+            } else {
+                16.0
+            };
+            let saved: RecentFiles = eframe::get_value(storage, "recent-files").unwrap_or_default();
+            for path in saved.paths.into_iter().rev() {
+                self.recent.record(path);
+            }
+        }
+    }
+    fn actions_enabled(&self) -> bool {
+        self.pending.is_none() && self.error.is_none() && self.rename.is_none()
+    }
+
+    fn rename_current(&mut self, name: &str) -> std::io::Result<()> {
+        let file = self.document.file.as_mut().unwrap();
+        let old = file.path.clone();
+        if self.other_documents.iter().any(|d| {
+            d.file
+                .as_ref()
+                .is_some_and(|f| f.path == old.with_file_name(name))
+        }) {
+            return Err(std::io::Error::other(
+                "Another open document has that name in this folder.",
+            ));
+        }
+        file.rename(name)?;
+        self.recent.paths.retain(|p| p != &old);
+        self.recent.record(file.path.clone());
+        self.title_dirty = true;
+        self.message = "Renamed".into();
+        Ok(())
+    }
+
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.rename.take() else {
+            return;
+        };
+        let mut submit = false;
+        let modal = egui::Modal::new(Id::new("rename")).show(ctx, |ui| {
+            ui.heading("Rename file");
+            let mut field = TextEdit::singleline(&mut dialog.name)
+                .desired_width(320.0)
+                .show(ui);
+            if dialog.select_stem {
+                field.response.request_focus();
+                let end = std::path::Path::new(&dialog.name)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .len();
+                field.state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(0),
+                    CCursor::new(dialog.name[..end].chars().count()),
+                )));
+                field.state.store(ctx, field.response.id);
+                dialog.select_stem = false;
+            }
+            if let Some(error) = &dialog.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                submit = ui.button("Rename").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+            });
+        });
+        if !modal.should_close() {
+            if !submit {
+                self.rename = Some(dialog);
+                return;
+            }
+            if let Err(e) = self.rename_current(&dialog.name) {
+                dialog.error = Some(e.to_string());
+                dialog.select_stem = true;
+                self.rename = Some(dialog);
+                return;
+            }
+        }
+        self.focus = true;
+        ctx.request_repaint();
+    }
+
+    fn sidebar(&mut self, ctx: &egui::Context, palette: Palette) {
+        if !self.sidebar_visible {
+            return;
+        }
+        let mut selected = None;
+        let mut close = None;
+        let mut rename = None;
+        let mut recent_path = None;
+        let enabled = self.actions_enabled();
+        egui::SidePanel::left("files-sidebar")
+            .default_width(224.0)
+            .min_width(172.0)
+            .max_width(320.0)
+            .show_separator_line(false)
+            .resizable(true)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.sidebar)
+                    .inner_margin(egui::Margin::same(8)),
+            )
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("files-list")
+                        .show(ui, |ui| {
+                            if !self.recent.paths.is_empty() {
+                                egui::CollapsingHeader::new(
+                                    RichText::new("RECENT FILES")
+                                        .small()
+                                        .color(palette.secondary),
+                                )
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for path in &self.recent.paths {
+                                        let name = path
+                                            .file_name()
+                                            .unwrap_or(path.as_os_str())
+                                            .to_string_lossy();
+                                        ui.push_id(path, |ui| {
+                                            let (response, _) = design::file_row(
+                                                ui,
+                                                &name,
+                                                &path.display().to_string(),
+                                                false,
+                                                false,
+                                                false,
+                                                palette,
+                                            );
+                                            if response.clicked() {
+                                                recent_path = Some(path.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("OPEN FILES").small().color(palette.secondary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if design::icon_button(ui, Icon::Plus, "New document · ⌘N")
+                                            .clicked()
+                                        {
+                                            self.request(Action::New, ctx);
+                                        }
+                                    },
+                                );
+                            });
+                            let mut documents: Vec<_> = std::iter::once(&self.document)
+                                .chain(&self.other_documents)
+                                .collect();
+                            documents.sort_by_key(|d| d.id);
+                            for document in documents {
+                                let path = document.file.as_ref().map_or_else(
+                                    || "Unsaved document".into(),
+                                    |f| f.path.display().to_string(),
+                                );
+                                ui.push_id(document.id, |ui| {
+                                    let (response, closed) = design::file_row(
+                                        ui,
+                                        &document.name(),
+                                        &path,
+                                        document.id == self.document.id,
+                                        document.dirty,
+                                        true,
+                                        palette,
+                                    );
+                                    if document.file.is_some() && !document.read_only {
+                                        response.context_menu(|ui| {
+                                            if ui.button("Rename…").clicked() {
+                                                rename = Some(document.id);
+                                                ui.close();
+                                            }
+                                        });
+                                        if response.double_clicked() {
+                                            rename = Some(document.id);
+                                        }
+                                    }
+                                    if closed {
+                                        close = Some(document.id);
+                                    } else if response.clicked() {
+                                        selected = Some(document.id);
+                                    }
+                                });
+                            }
+                        });
+                });
+            });
+        if let Some(id) = selected {
+            self.switch_document(id);
+        }
+        if let Some(id) = rename {
+            self.switch_document(id);
+            self.focus = false;
+            self.rename = Some(RenameDialog {
+                name: self.document.name(),
+                select_stem: true,
+                error: None,
+            });
+        }
+        if let Some(id) = close {
+            self.switch_document(id);
+            self.request(Action::Close, ctx);
+        }
+        if let Some(path) = recent_path {
+            self.open_recent(path);
+        }
+    }
+    fn text_options(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(250.0);
+        ui.label(RichText::new("Text & Appearance").strong());
+        ui.add_space(8.0);
+        #[cfg(target_os = "macos")]
+        if ui
+            .checkbox(&mut self.check_spelling, "Check spelling while typing")
+            .changed()
+        {
+            self.spelling.reset();
+        }
+        ui.checkbox(&mut self.wrap, "Soft wrap");
+        ui.add_enabled(
+            self.wrap,
+            egui::Slider::new(&mut self.columns, 20..=240).text("columns"),
+        );
+        ui.add(egui::Slider::new(&mut self.font_size, 10.0..=32.0).text("Text size"));
+        if ui.small_button("Reset text settings").clicked() {
+            self.wrap = true;
+            self.columns = 72;
+            self.font_size = 16.0;
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Appearance").small().weak());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.appearance, Appearance::System, "System");
+            ui.selectable_value(&mut self.appearance, Appearance::Light, "Light");
+            ui.selectable_value(&mut self.appearance, Appearance::Dark, "Dark");
+        });
+        #[cfg(target_os = "macos")]
+        {
+            ui.separator();
+            ui.label(
+                RichText::new("Make txt the default editor for")
+                    .small()
+                    .weak(),
+            );
+            ui.horizontal(|ui| {
+                for (label, markdown) in [("Plain text (.txt)", false), ("Markdown (.md)", true)] {
+                    if ui.button(label).clicked() {
+                        finder::set_default(markdown);
+                    }
+                }
+            });
+        }
+    }
+    fn focus_find(&mut self, ctx: &egui::Context) {
+        self.find_open = true;
+        self.focus = false;
+        ctx.memory_mut(|m| m.request_focus(Id::new("find")));
+    }
+    fn cycle_document(&mut self, previous: bool) {
+        let mut ids: Vec<_> = std::iter::once(&self.document)
+            .chain(&self.other_documents)
+            .map(|d| d.id)
+            .collect();
+        ids.sort_unstable();
+        let at = ids
+            .iter()
+            .position(|id| *id == self.document.id)
+            .unwrap_or(0);
+        let next = if previous {
+            (at + ids.len() - 1) % ids.len()
+        } else {
+            (at + 1) % ids.len()
+        };
+        self.switch_document(ids[next]);
+    }
+    fn open_recent(&mut self, path: PathBuf) {
+        if path.is_file() {
+            self.load(path);
+        } else {
+            self.error = Some(format!(
+                "Recent file is no longer available: {}",
+                path.display()
+            ));
+        }
+    }
+    fn editor_id(&self) -> Id {
+        Id::new((EDITOR, self.document.id))
+    }
+    fn switch_document(&mut self, id: u64) {
+        if let Some(index) = self.other_documents.iter().position(|d| d.id == id) {
+            std::mem::swap(&mut self.document, &mut self.other_documents[index]);
+            self.focus = true;
+            self.title_dirty = true;
+            self.refresh();
+            self.matches.clear();
+            self.preview_cache = markdown::Cache::default();
+        }
+    }
+    fn activate(&mut self, document: Document) {
+        let previous = std::mem::replace(&mut self.document, document);
+        if previous.file.is_some() || !previous.text.is_empty() || previous.dirty {
+            self.other_documents.push(previous);
+        }
+        self.focus = true;
+        self.title_dirty = true;
+        self.refresh();
+        self.matches.clear();
+        self.preview_cache = markdown::Cache::default();
+    }
+    fn load(&mut self, path: PathBuf) {
+        let path = std::fs::canonicalize(&path).unwrap_or_else(|_| {
+            if path.is_absolute() {
+                path.clone()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(&path)
+            }
+        });
+        if let Some(id) = std::iter::once(&self.document)
+            .chain(&self.other_documents)
+            .find(|d| d.file.as_ref().is_some_and(|f| f.path == path))
+            .map(|d| d.id)
+        {
+            self.switch_document(id);
+            self.recent.record(path);
+            return;
+        }
+        match FileState::load(&path) {
+            Ok((file, text)) => {
+                let mut document = Document::blank(self.next_id, self.open_read_only);
+                self.next_id += 1;
+                document.preview = self.force_preview
+                    || path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                        });
+                document.text = text;
+                document.file = Some(file);
+                self.activate(document);
+                self.recent.record(path);
+                self.message = "Opened".into();
+            }
+            Err(e) => self.error = Some(format!("Could not open {}: {e}", path.display())),
+        }
+    }
+    fn reset_editor(&mut self) {
+        self.document.pending_selection = Some(0..0);
+        self.document.selection = 0..0;
+        self.focus = true;
+        self.title_dirty = true;
+    }
+    fn refresh(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.spelling.reset();
+        self.document.words = self.document.text.split_whitespace().count();
+        self.document.lines = self.document.text.bytes().filter(|b| *b == b'\n').count() + 1;
+        self.search_dirty = true;
+    }
+    fn changed(&mut self) {
+        self.document.dirty = self
+            .document
+            .file
+            .as_ref()
+            .map_or(!self.document.text.is_empty(), |f| {
+                f.dirty(&self.document.text)
+            });
+        self.title_dirty = true;
+        self.refresh();
+    }
+    fn save(&mut self, save_as: bool) -> bool {
+        if self.document.read_only {
+            self.error = Some("This document is read only.".into());
+            return false;
+        }
+        if save_as || self.document.file.is_none() {
+            let name = self
+                .document
+                .file
+                .as_ref()
+                .and_then(|f| f.path.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled.txt");
+            let mut dialog = rfd::FileDialog::new().set_file_name(name);
+            if let Some(parent) = self.document.file.as_ref().and_then(|f| f.path.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            let Some(path) = dialog.save_file() else {
+                return false;
+            };
+            if self.document.file.as_ref().is_some_and(|f| {
+                let chosen = std::fs::canonicalize(&path).ok();
+                chosen.is_some() && chosen == std::fs::canonicalize(&f.path).ok()
+            }) {
+                return self.save(false);
+            }
+            let destination = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if self
+                .other_documents
+                .iter()
+                .any(|d| d.file.as_ref().is_some_and(|f| f.path == destination))
+            {
+                self.error =
+                    Some("That file is already open. Switch to it or choose another name.".into());
+                return false;
+            }
+            // Load the chosen destination before writing to retain conflict protection.
+            match FileState::load(&path) {
+                Ok((mut file, _)) => match file.save(&self.document.text) {
+                    Ok(()) => self.document.file = Some(file),
+                    Err(e) => {
+                        self.error = Some(e.to_string());
+                        return false;
+                    }
+                },
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    return false;
+                }
+            }
+        } else if let Some(file) = &mut self.document.file
+            && let Err(e) = file.save(&self.document.text)
+        {
+            self.error = Some(e.to_string());
+            return false;
+        }
+        self.document.dirty = false;
+        self.title_dirty = true;
+        if let Some(file) = &self.document.file {
+            self.recent.record(file.path.clone());
+        }
+        self.message = "Saved".into();
+        true
+    }
+    fn request(&mut self, action: Action, ctx: &egui::Context) {
+        if matches!(action, Action::Quit) {
+            let dirty = std::iter::once(&self.document)
+                .chain(&self.other_documents)
+                .find(|d| d.dirty && !self.quit_discarded.contains(&d.id))
+                .map(|d| d.id);
+            if let Some(id) = dirty {
+                self.switch_document(id);
+                self.pending = Some(action);
+            } else {
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if matches!(action, Action::Close) && self.document.dirty {
+            self.pending = Some(action);
+        } else {
+            self.perform(action, ctx);
+        }
+    }
+    fn perform(&mut self, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::Quit => self.request(Action::Quit, ctx),
+            Action::Close => {
+                self.document = self.other_documents.pop().unwrap_or_else(|| {
+                    let document = Document::blank(self.next_id, false);
+                    self.next_id += 1;
+                    document
+                });
+                self.focus = true;
+                self.title_dirty = true;
+                self.refresh();
+                self.matches.clear();
+                self.preview_cache = markdown::Cache::default();
+            }
+            Action::New => {
+                let document = Document::blank(self.next_id, false);
+                self.next_id += 1;
+                let previous = std::mem::replace(&mut self.document, document);
+                self.other_documents.push(previous);
+                self.reset_editor();
+                self.refresh();
+            }
+            Action::Open(path) => {
+                if let Some(path) = path {
+                    self.load(path);
+                } else if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                    for path in paths {
+                        self.load(path);
+                    }
+                }
+            }
+        }
+    }
+    fn search(&mut self) {
+        self.matches.clear();
+        self.match_index = 0;
+        if !self.query.is_empty() {
+            // ASCII folding keeps byte offsets valid even in mixed Unicode documents.
+            // Unicode letters retain their exact case; the UI calls this out.
+            if self.case_sensitive {
+                self.matches.extend(
+                    self.document
+                        .text
+                        .match_indices(&self.query)
+                        .map(|(i, s)| i..i + s.len()),
+                );
+            } else {
+                let text = self.document.text.to_ascii_lowercase();
+                let query = self.query.to_ascii_lowercase();
+                self.matches
+                    .extend(text.match_indices(&query).map(|(i, s)| i..i + s.len()));
+            }
+        }
+        self.search_dirty = false;
+    }
+    fn find_next(&mut self, previous: bool) {
+        if self.search_dirty {
+            self.search();
+        }
+        if self.matches.is_empty() {
+            self.message = "No matches".into();
+            return;
+        }
+        let cursor = self.document.selection.end;
+        self.match_index = if previous {
+            self.matches
+                .iter()
+                .rposition(|r| r.start < self.document.selection.start)
+                .unwrap_or(self.matches.len() - 1)
+        } else {
+            self.matches
+                .iter()
+                .position(|r| r.start >= cursor && *r != self.document.selection)
+                .unwrap_or(0)
+        };
+        self.document.pending_selection = Some(self.matches[self.match_index].clone());
+        self.focus = true;
+    }
+    fn checkpoint(&self, ctx: &egui::Context) {
+        let mut state = TextEdit::load_state(ctx, self.editor_id()).unwrap_or_default();
+        let start = self.document.text[..self.document.selection.start]
+            .chars()
+            .count();
+        let end = self.document.text[..self.document.selection.end]
+            .chars()
+            .count();
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(
+            CCursorRange::two(CCursor::new(start), CCursor::new(end)),
+            self.document.text.clone(),
+        ));
+        state.set_undoer(undoer);
+        state.store(ctx, self.editor_id());
+    }
+    fn replace(&mut self, all: bool, ctx: &egui::Context) {
+        if self.document.read_only || self.query.is_empty() {
+            return;
+        }
+        if self.search_dirty {
+            self.search();
+        }
+        if all {
+            self.checkpoint(ctx);
+            for range in self.matches.iter().rev() {
+                self.document
+                    .text
+                    .replace_range(range.clone(), &self.replacement);
+            }
+            self.document.pending_selection = Some(0..0);
+            self.document.selection = 0..0;
+            self.changed();
+        } else if self.matches.contains(&self.document.selection) {
+            self.checkpoint(ctx);
+            let start = self.document.selection.start;
+            self.document
+                .text
+                .replace_range(self.document.selection.clone(), &self.replacement);
+            self.document.selection = start..start + self.replacement.len();
+            self.changed();
+            self.find_next(false);
+        } else {
+            self.find_next(false);
+        }
+    }
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let command = Modifiers::COMMAND;
+        let shift = Modifiers {
+            shift: true,
+            ..command
+        };
+        let consume = |m, k| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if consume(shift, Key::B) {
+            self.sidebar_visible = !self.sidebar_visible;
+        }
+        if consume(command, Key::Comma) {
+            self.text_options_open = !self.text_options_open;
+        }
+        if consume(
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::NONE
+            },
+            Key::Tab,
+        ) {
+            self.cycle_document(true);
+        } else if consume(Modifiers::CTRL, Key::Tab) {
+            self.cycle_document(false);
+        }
+        if consume(shift, Key::S) {
+            self.save(true);
+        } else if consume(command, Key::S) {
+            self.save(false);
+        }
+        if consume(command, Key::O) {
+            self.request(Action::Open(None), ctx);
+        }
+        if consume(command, Key::N) {
+            self.request(Action::New, ctx);
+        }
+        if consume(command, Key::W) {
+            self.request(Action::Close, ctx);
+        }
+        if consume(command, Key::Q) {
+            self.request(Action::Quit, ctx);
+        }
+        if consume(command, Key::F) {
+            self.focus_find(ctx);
+        }
+        if consume(shift, Key::G) {
+            self.find_next(true);
+        } else if consume(command, Key::G) {
+            self.find_next(false);
+        }
+        if consume(command, Key::L) {
+            self.goto_open = true;
+        }
+        if consume(command, Key::P) {
+            self.document.preview = !self.document.preview;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            self.help = !self.help;
+        }
+        if consume(command, Key::Plus) || consume(command, Key::Equals) {
+            self.font_size = (self.font_size + 1.0).min(32.0);
+        }
+        if consume(command, Key::Minus) {
+            self.font_size = (self.font_size - 1.0).max(10.0);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.find_open = false;
+            self.goto_open = false;
+            self.help = false;
+            self.text_options_open = false;
+            self.focus = true;
+        }
+    }
+    fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            if design::icon_button(ui, Icon::Sidebar, "Toggle sidebar · ⌘⇧B").clicked() {
+                self.sidebar_visible = !self.sidebar_visible;
+            }
+            ui.add_space(4.0);
+            ui.menu_button("File", |ui| {
+                if ui
+                    .add(egui::Button::new("New").shortcut_text("⌘N"))
+                    .clicked()
+                {
+                    self.request(Action::New, ctx);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Open…").shortcut_text("⌘O"))
+                    .clicked()
+                {
+                    self.request(Action::Open(None), ctx);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !self.document.read_only,
+                        egui::Button::new("Save").shortcut_text("⌘S"),
+                    )
+                    .clicked()
+                {
+                    self.save(false);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !self.document.read_only,
+                        egui::Button::new("Save As…").shortcut_text("⇧⌘S"),
+                    )
+                    .clicked()
+                {
+                    self.save(true);
+                    ui.close();
+                }
+                ui.menu_button("Open Recent", |ui| {
+                    let mut selected = None;
+                    if self.recent.paths.is_empty() {
+                        ui.weak("No recent files");
+                    }
+                    for path in &self.recent.paths {
+                        if ui.button(path.display().to_string()).clicked() {
+                            selected = Some(path.clone());
+                        }
+                    }
+                    if let Some(path) = selected {
+                        self.open_recent(path);
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ui
+                    .add(egui::Button::new("Close File").shortcut_text("⌘W"))
+                    .clicked()
+                {
+                    self.request(Action::Close, ctx);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Quit txt").shortcut_text("⌘Q"))
+                    .clicked()
+                {
+                    self.request(Action::Quit, ctx);
+                    ui.close();
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                for (name, key, shift) in [
+                    ("Undo", Key::Z, false),
+                    ("Redo", Key::Z, true),
+                    ("Cut", Key::X, false),
+                    ("Copy", Key::C, false),
+                    ("Paste", Key::V, false),
+                    ("Select all", Key::A, false),
+                ] {
+                    let shortcut = match (key, shift) {
+                        (Key::Z, true) => "⇧⌘Z",
+                        (Key::Z, false) => "⌘Z",
+                        (Key::X, _) => "⌘X",
+                        (Key::C, _) => "⌘C",
+                        (Key::V, _) => "⌘V",
+                        _ => "⌘A",
+                    };
+                    if ui
+                        .add(egui::Button::new(name).shortcut_text(shortcut))
+                        .clicked()
+                    {
+                        self.focus = true;
+                        // Clipboard operations use egui's native integration; paste uses the platform clipboard.
+                        match key {
+                            Key::C => ctx.copy_text(
+                                self.document.text[self.document.selection.clone()].into(),
+                            ),
+                            Key::X if !self.document.read_only => {
+                                self.checkpoint(ctx);
+                                ctx.copy_text(
+                                    self.document.text[self.document.selection.clone()].into(),
+                                );
+                                self.document
+                                    .text
+                                    .replace_range(self.document.selection.clone(), "");
+                                self.document.selection =
+                                    self.document.selection.start..self.document.selection.start;
+                                self.document.pending_selection =
+                                    Some(self.document.selection.clone());
+                                self.changed();
+                            }
+                            Key::V if !self.document.read_only => {
+                                if let Ok(mut clipboard) = arboard_clipboard()
+                                    && let Ok(text) = clipboard.get_text()
+                                {
+                                    ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+                                }
+                            }
+                            Key::A => {
+                                self.document.pending_selection = Some(0..self.document.text.len())
+                            }
+                            Key::Z => ctx.input_mut(|i| {
+                                i.events.push(egui::Event::Key {
+                                    key,
+                                    physical_key: None,
+                                    pressed: true,
+                                    repeat: false,
+                                    modifiers: Modifiers {
+                                        command: true,
+                                        mac_cmd: cfg!(target_os = "macos"),
+                                        ctrl: !cfg!(target_os = "macos"),
+                                        shift,
+                                        ..Default::default()
+                                    },
+                                })
+                            }),
+                            _ => {}
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add(egui::Button::new("Find…").shortcut_text("⌘F"))
+                    .clicked()
+                {
+                    self.focus_find(ctx);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Go to Line…").shortcut_text("⌘L"))
+                    .clicked()
+                {
+                    self.goto_open = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                ui.checkbox(&mut self.sidebar_visible, "Show Sidebar   ⌘⇧B");
+                ui.checkbox(&mut self.document.preview, "Split Preview   ⌘P");
+                if ui
+                    .add(egui::Button::new("Settings…").shortcut_text("⌘,"))
+                    .clicked()
+                {
+                    self.text_options_open = true;
+                    ui.close();
+                }
+            });
+            if ui.button("Help").clicked() {
+                self.help = !self.help;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let response = ui
+                    .add(egui::Button::new("Settings").frame(false))
+                    .on_hover_text("Settings · ⌘,");
+                if response.clicked() {
+                    self.text_options_open = !self.text_options_open;
+                }
+                let mut open = self.text_options_open;
+                egui::Popup::from_response(&response)
+                    .open_bool(&mut open)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .layout(egui::Layout::top_down(egui::Align::Min))
+                    .show(|ui| self.text_options(ui));
+                self.text_options_open = open;
+                ui.separator();
+                if ui
+                    .selectable_label(self.document.preview, "Split")
+                    .on_hover_text("Show Markdown beside the editor · ⌘P")
+                    .clicked()
+                {
+                    self.document.preview = true;
+                }
+                if ui
+                    .selectable_label(!self.document.preview, "Editor")
+                    .on_hover_text("Editor only · ⌘P toggles preview")
+                    .clicked()
+                {
+                    self.document.preview = false;
+                }
+                if design::icon_button(ui, Icon::Search, "Find in document · ⌘F").clicked() {
+                    self.focus_find(ctx);
+                }
+            });
+        });
+    }
+}
+// Kept behind a small helper so native clipboard failures are harmless.
+fn arboard_clipboard() -> Result<arboard::Clipboard, arboard::Error> {
+    arboard::Clipboard::new()
+}
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.rename = None;
+            self.request(Action::Quit, ctx);
+        }
+        if self.actions_enabled() {
+            self.shortcuts(ctx);
+        }
+        let palette = design::apply(ctx, self.appearance);
+        if self.last_appearance != Some(self.appearance) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.appearance {
+                Appearance::System => egui::SystemTheme::SystemDefault,
+                Appearance::Light => egui::SystemTheme::Light,
+                Appearance::Dark => egui::SystemTheme::Dark,
+            }));
+            self.last_appearance = Some(self.appearance);
+        }
+        if self.title_dirty {
+            let name = self.document.name();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "{}{} — txt",
+                if self.document.dirty { "● " } else { "" },
+                name
+            )));
+            self.title_dirty = false;
+        }
+        if self.actions_enabled() {
+            let dropped: Vec<_> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
+            });
+            for path in dropped {
+                self.load(path);
+            }
+        }
+        egui::TopBottomPanel::top("toolbar")
+            .frame(palette.frame())
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(self.actions_enabled(), |ui| self.menu(ui, ctx));
+            });
+        if self.find_open {
+            egui::TopBottomPanel::top("search")
+                .frame(palette.frame())
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Find");
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.query)
+                                .id(Id::new("find"))
+                                .desired_width(190.0),
+                        );
+                        if response.changed() {
+                            self.search_dirty = true;
+                        }
+                        let enter = response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui
+                        .checkbox(&mut self.case_sensitive, "Match case")
+                        .on_hover_text(
+                            "When off, case folding applies to A–Z. Other scripts match exactly.",
+                        )
+                        .changed()
+                    {
+                        self.search_dirty = true;
+                    }
+                        if ui.button("Previous").clicked() {
+                            self.find_next(true);
+                        }
+                        if ui.button("Next").clicked() || enter {
+                            self.find_next(false);
+                        }
+                        if self.search_dirty {
+                            self.search();
+                        }
+                        ui.label(
+                            RichText::new(if self.matches.is_empty() && !self.query.is_empty() {
+                                "No matches".into()
+                            } else if self.matches.len() == 1 {
+                                "1 match".into()
+                            } else {
+                                format!("{} matches", self.matches.len())
+                            })
+                            .color(palette.secondary),
+                        );
+                        ui.checkbox(&mut self.show_replace, "Replace");
+                        if ui.small_button("×").clicked() {
+                            self.find_open = false;
+                            self.focus = true;
+                        }
+                    });
+                    if self.show_replace {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Replace");
+                            ui.add(
+                                TextEdit::singleline(&mut self.replacement).desired_width(170.0),
+                            );
+                            if ui
+                                .add_enabled(!self.document.read_only, egui::Button::new("Replace"))
+                                .clicked()
+                            {
+                                self.replace(false, ctx);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.document.read_only,
+                                    egui::Button::new("Replace all"),
+                                )
+                                .clicked()
+                            {
+                                self.replace(true, ctx);
+                            }
+                        });
+                    }
+                });
+        }
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.chrome)
+                    .inner_margin(egui::Margin::symmetric(16, 3)),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
+                ui.visuals_mut().override_text_color = Some(palette.secondary);
+                ui.horizontal(|ui| {
+                    let at = self.document.selection.end.min(self.document.text.len());
+                    let prefix = &self.document.text[..at];
+                    let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+                    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                    ui.label(format!("Ln {line}, Col {column}"));
+                    ui.separator();
+                    ui.label(format!(
+                        "{} lines  ·  {} words",
+                        self.document.lines, self.document.words
+                    ));
+                    ui.separator();
+                    ui.label(if self.document.dirty {
+                        "Edited"
+                    } else {
+                        &self.message
+                    });
+                    if !self.document.selection.is_empty() {
+                        ui.separator();
+                        ui.label(format!(
+                            "{} selected",
+                            self.document.text[self.document.selection.clone()]
+                                .chars()
+                                .count()
+                        ));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label("UTF-8");
+                    });
+                });
+            });
+        self.sidebar(ctx, palette);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.canvas).inner_margin(16))
+            .show(ctx, |ui| {
+                let char_width =
+                    ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(self.font_size), 'M'));
+                let available = ui.available_width();
+                let editor_width = if self.document.preview {
+                    (available - 24.0) * 0.5
+                } else {
+                    available
+                };
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(editor_width, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(editor_width);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("DOCUMENT").small().color(palette.secondary),
+                                )
+                                .on_hover_text(
+                                    self.document.file.as_ref().map_or_else(
+                                        || "Unsaved document".into(),
+                                        |f| f.path.display().to_string(),
+                                    ),
+                                );
+                                if self.document.read_only {
+                                    ui.label(
+                                        RichText::new("Read Only").small().color(palette.secondary),
+                                    );
+                                }
+                            });
+                            if self.document.text.is_empty() && self.document.file.is_none() {
+                                ui.label(
+                                    RichText::new("Open a file with ⌘O, or drop files here.")
+                                        .small()
+                                        .color(palette.secondary),
+                                );
+                            }
+                            let target = (self.columns as f32 * char_width)
+                                .min((editor_width - 30.0).max(char_width));
+                            egui::ScrollArea::both()
+                                .id_salt(("editor-scroll", self.document.id))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let editor_id = self.editor_id();
+                                    let highlighting = self.find_open
+                                        && !self.search_dirty
+                                        && !self.matches.is_empty();
+                                    if highlighting
+                                        && self.matches.get(self.match_index)
+                                            == Some(&self.document.selection)
+                                    {
+                                        ui.visuals_mut().selection.bg_fill = palette.selected_match;
+                                    }
+                                    let mut build = |buffer: &mut dyn egui::TextBuffer| {
+                                        let mut layout = design::find_layout(
+                                            &self.matches,
+                                            self.font_size,
+                                            palette,
+                                        );
+                                        let mut editor = TextEdit::multiline(buffer)
+                                            .id(editor_id)
+                                            .font(FontId::monospace(self.font_size))
+                                            .frame(false)
+                                            .hint_text("Start writing…")
+                                            .lock_focus(true)
+                                            .desired_width(if self.wrap {
+                                                target
+                                            } else {
+                                                f32::INFINITY
+                                            })
+                                            .desired_rows(30)
+                                            .cursor_at_end(false);
+                                        if highlighting {
+                                            editor = editor.layouter(&mut layout);
+                                        }
+                                        editor.show(ui)
+                                    };
+                                    let mut output = if self.document.read_only {
+                                        build(&mut self.document.text.as_str())
+                                    } else {
+                                        build(&mut self.document.text)
+                                    };
+                                    if self.focus {
+                                        output.response.request_focus();
+                                        self.focus = false;
+                                    }
+                                    if output.response.changed() {
+                                        self.changed();
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    if self.check_spelling
+                                        && let Some((range, choice)) = self.spelling.show(
+                                            ui,
+                                            &output,
+                                            &self.document.text,
+                                            self.document.read_only,
+                                        )
+                                    {
+                                        let end = range.start + choice.len();
+                                        self.document.text.replace_range(range, &choice);
+                                        self.document.pending_selection = Some(end..end);
+                                        self.focus = true;
+                                        self.changed();
+                                        ctx.request_repaint();
+                                        return;
+                                    }
+                                    if let Some(range) = self.document.pending_selection.take() {
+                                        let start = self.document.text
+                                            [..range.start.min(self.document.text.len())]
+                                            .chars()
+                                            .count();
+                                        let end = self.document.text
+                                            [..range.end.min(self.document.text.len())]
+                                            .chars()
+                                            .count();
+                                        output.state.cursor.set_char_range(Some(
+                                            CCursorRange::two(
+                                                CCursor::new(start),
+                                                CCursor::new(end),
+                                            ),
+                                        ));
+                                        output.state.store(ctx, self.editor_id());
+                                        self.document.selection = range;
+                                        let cursor = CCursor::new(end);
+                                        let rect = output
+                                            .galley
+                                            .pos_from_cursor(cursor)
+                                            .translate(output.galley_pos.to_vec2());
+                                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                        ctx.request_repaint();
+                                    } else if let Some(range) = output.cursor_range {
+                                        let [a, b] = range.sorted_cursors();
+                                        let byte = |n| {
+                                            self.document
+                                                .text
+                                                .char_indices()
+                                                .nth(n)
+                                                .map_or(self.document.text.len(), |(i, _)| i)
+                                        };
+                                        self.document.selection = byte(a.index)..byte(b.index);
+                                    }
+                                });
+                        },
+                    );
+                    if self.document.preview {
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(
+                                (available - editor_width - 24.0).max(0.0),
+                                ui.available_height(),
+                            ),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width((available - editor_width - 24.0).max(0.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("MARKDOWN PREVIEW").small().weak());
+                                });
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("preview-scroll", self.document.id))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        markdown::render(
+                                            ui,
+                                            &mut self.preview_cache,
+                                            &self.document.text,
+                                            self.font_size,
+                                        );
+                                    });
+                            },
+                        );
+                    }
+                });
+            });
+        if self.goto_open {
+            egui::Window::new("Go to line")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let response = ui.text_edit_singleline(&mut self.goto);
+                    response.request_focus();
+                    if (ui.button("Go").clicked()
+                        || (response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                        && let Ok(line) = self.goto.parse::<usize>()
+                    {
+                        let at = if line <= 1 {
+                            0
+                        } else {
+                            self.document
+                                .text
+                                .match_indices('\n')
+                                .nth(line - 2)
+                                .map_or(self.document.text.len(), |(i, _)| i + 1)
+                        };
+                        self.document.pending_selection = Some(at..at);
+                        self.goto_open = false;
+                        self.focus = true;
+                    }
+                });
+        }
+        let hovered_files = ctx.input(|i| i.raw.hovered_files.len());
+        if hovered_files > 0 && self.actions_enabled() {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                Id::new("file-drop"),
+            ));
+            let rect = ctx.content_rect().shrink(16.0);
+            painter.rect_filled(rect, 8, palette.canvas.linear_multiply(0.96));
+            painter.rect_stroke(
+                rect,
+                8,
+                egui::Stroke::new(1.5, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!(
+                    "Release to open {} file{}",
+                    hovered_files,
+                    if hovered_files == 1 { "" } else { "s" }
+                ),
+                FontId::proportional(20.0),
+                palette.accent,
+            );
+        }
+        if self.help {
+            egui::Window::new("txt · Keyboard shortcuts").open(&mut self.help).show(ctx,|ui| {
+                ui.label("Use ⌘ on macOS, Ctrl on other platforms."); ui.separator();
+                for (key,action) in [("⌘N / ⌘O","New / Open"),("⌘S / ⇧⌘S","Save / Save as"),("⌘Z / ⇧⌘Z","Undo / Redo"),("⌘X / ⌘C / ⌘V","Cut / Copy / Paste"),("⌘A","Select all"),("⌘F","Find and replace"),("⌘G / ⇧⌘G","Next / Previous match"),("⌘L","Go to line"),("⌘P","Toggle Markdown preview"),("⌘⇧B","Show / hide sidebar"),("Ctrl+Tab / ⇧Ctrl+Tab","Next / previous document"),("⌘,","Settings"),("⌘+ / ⌘−","Font size"),("⌘W / ⌘Q","Close file / Quit"),("Esc","Close search / dialog"),("F1","Help")] { ui.horizontal(|ui| {ui.monospace(key);ui.label(action);}); }
+                ui.separator(); ui.label("Drag files into the window to open them. Soft wrapping changes display only; saved lines stay intact.");
+            });
+        }
+        self.rename_dialog(ctx);
+        if let Some(action) = self.pending.clone() {
+            let modal = egui::Modal::new(Id::new("unsaved")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Save your changes?");
+                ui.label(format!("{} has unsaved changes.", self.document.name()));
+                ui.label(
+                    RichText::new("Your changes will be lost if you close without saving.")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Don't Save").clicked() {
+                        self.pending = None;
+                        if matches!(action, Action::Quit) {
+                            self.quit_discarded.insert(self.document.id);
+                        }
+                        self.perform(action.clone(), ctx);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save = ui.add(
+                            egui::Button::new(RichText::new("Save").color(Color32::WHITE))
+                                .fill(palette.accent),
+                        );
+                        let enter = self.error.is_none()
+                            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                        if (save.clicked() || enter) && self.save(false) {
+                            self.pending = None;
+                            self.perform(action.clone(), ctx);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending = None;
+                            self.quit_discarded.clear();
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && self.error.is_none() {
+                self.pending = None;
+                self.quit_discarded.clear();
+                self.focus = true;
+            }
+        }
+        if let Some(error) = self.error.clone() {
+            egui::Modal::new(Id::new("error")).show(ctx, |ui| {
+                ui.heading("Could not complete action");
+                ui.label(error);
+                if ui.button("OK").clicked() {
+                    self.error = None;
+                }
+            });
+        }
+    }
+}
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "recent-files", &self.recent);
+        eframe::set_value(
+            storage,
+            "display-preferences",
+            &DisplayPreferences {
+                check_spelling: self.check_spelling,
+                appearance: self.appearance,
+                sidebar_visible: self.sidebar_visible,
+                wrap: self.wrap,
+                columns: self.columns,
+                font_size: self.font_size,
+            },
+        );
+    }
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if self.actions_enabled() && !self.closing {
+            for event in finder::events(ctx) {
+                match event {
+                    finder::Event::Spelling(rev, pairs) => {
+                        self.spelling.receive(&self.document.text, rev, pairs)
+                    }
+                    finder::Event::Open(path) => {
+                        self.open_recent(path);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    finder::Event::Error(message) => self.error = Some(message),
+                    finder::Event::Success(message) => self.message = message,
+                }
+            }
+        }
+        self.draw(ctx);
+    }
+}
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/txt.png"))
+                    .expect("valid txt application icon"),
+            )
+            .with_inner_size([1100.0, 800.0])
+            .with_min_inner_size([640.0, 400.0])
+            .with_app_id("txt"),
+        persist_window: true,
+        vsync: true,
+        ..Default::default()
+    }
+}
+fn main() -> ExitCode {
+    let mut paths = Vec::new();
+    let mut columns = 72;
+    let mut wrap_override = false;
+    let mut read_only = false;
+    let mut preview = false;
+    let mut args = std::env::args_os().skip(1);
+    let mut positional = false;
+    while let Some(arg) = args.next() {
+        let value = arg.to_string_lossy();
+        match value.as_ref() {
+            "--help" | "-h" if !positional => {
+                println!(
+                    "txt {} — a standalone text and Markdown editor\n\nUsage: txt [OPTIONS] [FILE ...]\n\n  --wrap N       Soft-wrap columns (20–240, default 72)\n  --preview      Show Markdown preview\n  --read-only    Disable editing and saving\n  --version      Print version\n  --help         Show help\n\nRun with no file for a new document. A missing file is created on Save.",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--version" | "-V" if !positional => {
+                println!("txt {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--" if !positional => positional = true,
+            "--preview" if !positional => preview = true,
+            "--read-only" if !positional => read_only = true,
+            "--wrap" if !positional => {
+                wrap_override = true;
+                columns = args
+                    .next()
+                    .and_then(|a| a.to_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(0);
+                if !(20..=240).contains(&columns) {
+                    eprintln!("txt: --wrap requires a number from 20 to 240");
+                    return ExitCode::FAILURE;
+                }
+            }
+            _ if !positional && value.starts_with('-') => {
+                eprintln!("txt: unknown option {value}");
+                return ExitCode::FAILURE;
+            }
+            _ => {
+                paths.push(PathBuf::from(arg));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    finder::install();
+    let options = native_options();
+    match eframe::run_native(
+        "txt",
+        options,
+        Box::new(move |cc| {
+            design::install_fonts(&cc.egui_ctx);
+            let mut app = App::new(None, columns, read_only, preview);
+            app.restore_recent(cc.storage);
+            if wrap_override {
+                app.columns = columns;
+                app.wrap = true;
+            }
+            for path in paths {
+                app.load(path);
+            }
+            Ok(Box::new(app))
+        }),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("txt: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1100.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        )
+    }
+    fn label_position(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().trim() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|s| find(&s.shape, label))
+    }
+
+    #[test]
+    fn recent_files_starts_collapsed_above_open_files() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md");
+        app.recent.record(path);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let recent = label_position(&output, "RECENT FILES").unwrap();
+        let open = label_position(&output, "OPEN FILES").unwrap();
+        assert!(recent.y < open.y);
+        assert!(label_position(&output, "README.md").is_none());
+        click_label(&mut app, &ctx, "RECENT FILES");
+        for _ in 0..15 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_label(&mut app, &ctx, "README.md");
+        assert_eq!(app.document.name(), "README.md");
+    }
+
+    fn click_label(app: &mut App, ctx: &egui::Context, label: &str) {
+        click_label_with(app, ctx, label, egui::PointerButton::Primary);
+    }
+    fn click_label_with(
+        app: &mut App,
+        ctx: &egui::Context,
+        label: &str,
+        button: egui::PointerButton,
+    ) {
+        frame(app, ctx, vec![]);
+        let output = frame(app, ctx, vec![]);
+        let pos =
+            label_position(&output, label).unwrap_or_else(|| panic!("Missing button: {label}"));
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(app, ctx, vec![egui::Event::PointerMoved(pos), event(true)]);
+        frame(app, ctx, vec![event(false)]);
+    }
+    #[test]
+    fn sidebar_rename_keeps_edits_and_extension() {
+        let dir = std::env::temp_dir().join(format!("txt-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let old = dir.join("café.txt");
+        let new = dir.join("notes.txt");
+        std::fs::write(&old, "original").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(Some(old.clone()), 72, false, false);
+        app.document.text = "edited".into();
+        app.changed();
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        click_label(&mut app, &ctx, "café.txt");
+        click_label(&mut app, &ctx, "café.txt");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("notes".into())]);
+        assert_eq!(app.rename.as_ref().unwrap().name, "notes.txt");
+        frame(&mut app, &ctx, vec![key(Key::Enter)]);
+        assert!(app.rename.is_none());
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "original");
+        assert_eq!(app.recent.paths, vec![new.clone()]);
+        assert!(app.document.dirty);
+        assert!(app.save(false));
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "edited");
+        click_label_with(&mut app, &ctx, "notes.txt", egui::PointerButton::Secondary);
+        click_label(&mut app, &ctx, "Rename…");
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.rename.is_some());
+        frame(&mut app, &ctx, vec![key(Key::Escape)]);
+        assert!(app.rename.is_none());
+        std::fs::remove_file(new).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn find_highlights_matches_in_both_themes() {
+        for (appearance, dark) in [(Appearance::Light, false), (Appearance::Dark, true)] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(None, 72, false, false);
+            app.appearance = appearance;
+            app.document.text = "He has erected a multitude of New Offices, and sent hither swarms of Officers.\nCafé HITHER".into();
+            app.refresh();
+            app.query = "hither".into();
+            app.find_open = true;
+            let palette = Palette::new(dark);
+            let highlighted = |output: egui::FullOutput| {
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text().starts_with("He has erected") => {
+                            Some(t)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let job = &text.galley.job;
+                job.sections
+                    .iter()
+                    .filter(|s| s.format.background == palette.find_match)
+                    .map(|s| job.text[s.byte_range.clone()].to_owned())
+                    .collect::<Vec<_>>()
+            };
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(
+                highlighted(frame(&mut app, &ctx, vec![])),
+                ["hither", "HITHER"]
+            );
+            app.case_sensitive = true;
+            app.search_dirty = true;
+            assert_eq!(highlighted(frame(&mut app, &ctx, vec![])), ["hither"]);
+            assert!(label_position(&frame(&mut app, &ctx, vec![]), "1 match").is_some());
+            app.find_next(false);
+            frame(&mut app, &ctx, vec![]);
+            let output = frame(&mut app, &ctx, vec![]);
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.rows.iter().any(|row|
+                    row.visuals.mesh.vertices.iter().any(|v| v.color == palette.selected_match)))));
+            app.find_open = false;
+            assert!(highlighted(frame(&mut app, &ctx, vec![])).is_empty());
+            assert!(!app.document.dirty);
+        }
+    }
+
+    #[test]
+    fn shortcuts_reveal_controls_and_search_keeps_focus() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        let command = |key, shift| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                command: true,
+                mac_cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                shift,
+                ..Default::default()
+            },
+        };
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![command(Key::B, true)]);
+        assert!(!app.sidebar_visible);
+        frame(&mut app, &ctx, vec![command(Key::Comma, false)]);
+        assert!(app.text_options_open);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.text_options_open);
+        frame(&mut app, &ctx, vec![command(Key::F, false)]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("needle".into())]);
+        assert_eq!(app.query, "needle");
+        assert!(app.document.text.is_empty());
+        assert!(!app.show_replace);
+        click_label(&mut app, &ctx, "Replace");
+        assert!(app.show_replace);
+    }
+    #[test]
+    fn cycling_and_escape_from_unsaved_dialog_preserve_documents() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        app.document.text = "Keep this".into();
+        app.changed();
+        let first = app.document.id;
+        app.perform(Action::New, &ctx);
+        let second = app.document.id;
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }],
+        );
+        assert_eq!(app.document.id, first);
+        app.cycle_document(true);
+        assert_eq!(app.document.id, second);
+        app.switch_document(first);
+        app.request(Action::Close, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(app.pending.is_none());
+        assert_eq!(app.document.text, "Keep this");
+        assert!(app.document.dirty);
+    }
+    #[test]
+    fn sidebar_switches_documents_and_preserves_independent_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("first edits".into())],
+        );
+        let first = app.document.id;
+        app.request(Action::New, &ctx);
+        assert!(app.pending.is_none());
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("second edits".into())],
+        );
+        let second = app.document.id;
+        click_label(&mut app, &ctx, &format!("Untitled {first}"));
+        assert_eq!(app.document.id, first);
+        assert_eq!(app.document.text, "first edits");
+        assert!(app.document.dirty);
+        let undo = egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                command: true,
+                mac_cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+        };
+        frame(&mut app, &ctx, vec![undo]);
+        assert!(app.document.text.is_empty());
+        click_label(&mut app, &ctx, &format!("Untitled {second}"));
+        assert_eq!(app.document.text, "second edits");
+        assert!(app.document.dirty);
+    }
+    #[test]
+    fn quit_checks_every_dirty_file_and_cancel_preserves_edits() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        app.document.text = "first".into();
+        app.changed();
+        app.request(Action::New, &ctx);
+        app.document.text = "second".into();
+        app.changed();
+        let second = app.document.id;
+        app.request(Action::Quit, &ctx);
+        assert!(matches!(app.pending, Some(Action::Quit)));
+        click_label(&mut app, &ctx, "Don't Save");
+        assert_ne!(app.document.id, second);
+        assert!(matches!(app.pending, Some(Action::Quit)));
+        click_label(&mut app, &ctx, "Cancel");
+        assert!(app.pending.is_none());
+        assert!(!app.closing);
+        assert!(app.quit_discarded.is_empty());
+        assert!(app.document.dirty && app.other_documents[0].dirty);
+        app.request(Action::Quit, &ctx);
+        click_label(&mut app, &ctx, "Don't Save");
+        click_label(&mut app, &ctx, "Don't Save");
+        assert!(app.closing);
+    }
+    #[test]
+    fn dock_icon_uses_txt_artwork() {
+        let options = native_options();
+        let icon = options.viewport.icon.unwrap();
+        assert_eq!((icon.width, icon.height), (512, 512));
+        assert_eq!(icon.rgba[3], 0);
+        let pixel = &icon.rgba[4 * (100 * 512 + 256)..];
+        assert!(pixel[2] > pixel[0] && pixel[3] == 255);
+    }
+    #[test]
+    fn preview_follows_document() {
+        let mut app = App::new(None, 72, false, false);
+        app.load("example.MD".into());
+        assert!(app.document.preview);
+        let id = app.document.id;
+        app.load("example.txt".into());
+        assert!(!app.document.preview);
+        app.switch_document(id);
+        assert!(app.document.preview);
+        app.document.preview = false;
+        app.load("other.markdown".into());
+        assert!(app.document.preview);
+        app.switch_document(id);
+        assert!(!app.document.preview);
+    }
+    #[test]
+    fn files_reopen_without_duplicates_and_save_independently() {
+        let dir = std::env::temp_dir().join(format!("txt-documents-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&first, "original first").unwrap();
+        std::fs::write(&second, "original second").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(Some(first.clone()), 72, false, false);
+        app.document.text = "changed first".into();
+        app.changed();
+        let first_id = app.document.id;
+        app.load(second.clone());
+        app.document.text = "changed second".into();
+        app.changed();
+        app.load(dir.join(".").join("first.txt"));
+        assert_eq!(app.document.id, first_id);
+        assert_eq!(app.other_documents.len(), 1);
+        assert_eq!(app.document.text, "changed first");
+        assert!(app.save(false));
+        assert!(!app.document.dirty);
+        assert!(app.other_documents[0].dirty);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "changed first");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "original second");
+        app.request(Action::Close, &ctx);
+        assert_eq!(app.document.text, "changed second");
+        app.request(Action::Close, &ctx);
+        assert!(app.pending.is_some());
+        click_label(&mut app, &ctx, "Cancel");
+        assert_eq!(app.document.text, "changed second");
+        app.request(Action::Close, &ctx);
+        click_label(&mut app, &ctx, "Save");
+        assert!(app.document.file.is_none());
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "changed second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn ten_recent_files_survive_storage_round_trip_and_window_persistence_is_enabled() {
+        #[derive(Default)]
+        struct Storage(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Storage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn flush(&mut self) {}
+        }
+        let mut app = App::new(None, 72, false, false);
+        for index in 0..12 {
+            app.recent
+                .record(PathBuf::from(format!("/tmp/file-{index}.txt")));
+        }
+        app.recent.record(PathBuf::from("/tmp/file-5.txt"));
+        assert_eq!(app.recent.paths.len(), 10);
+        assert_eq!(app.recent.paths[0], PathBuf::from("/tmp/file-5.txt"));
+        assert!(!app.recent.paths.contains(&PathBuf::from("/tmp/file-0.txt")));
+        app.appearance = Appearance::Dark;
+        app.sidebar_visible = false;
+        app.wrap = false;
+        app.columns = 98;
+        app.font_size = 19.0;
+        let mut storage = Storage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut restored = App::new(None, 72, false, false);
+        restored.restore_recent(Some(&storage));
+        assert_eq!(restored.recent.paths, app.recent.paths);
+        assert!(restored.appearance == Appearance::Dark);
+        assert!(!restored.sidebar_visible && !restored.wrap);
+        assert_eq!(restored.columns, 98);
+        assert_eq!(restored.font_size, 19.0);
+        assert!(native_options().persist_window);
+        assert!(!eframe::App::persist_egui_memory(&app));
+    }
+    #[test]
+    fn desktop_edit_find_replace_and_preview() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, true);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("# Hello 世界\nA quiet editor.\n".into())],
+        );
+        assert_eq!(app.document.text, "# Hello 世界\nA quiet editor.\n");
+        assert!(app.document.dirty);
+        app.query = "世界".into();
+        app.find_next(false);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(&app.document.text[app.document.selection.clone()], "世界");
+        app.replacement = "Rust".into();
+        app.replace(false, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.document.text.contains("Hello Rust"));
+        app.document.preview = false;
+        app.columns = 20;
+        frame(&mut app, &ctx, vec![]);
+        app.document.preview = true;
+        app.wrap = false;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.document.lines, 3);
+    }
+    #[test]
+    fn preview_stays_beside_editor_and_stacks_document_blocks() {
+        use egui::epaint::{Shape, TextShape};
+        fn collect(shape: &Shape, texts: &mut Vec<TextShape>) {
+            match shape {
+                Shape::Text(text) => texts.push(text.clone()),
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, texts)),
+                _ => {}
+            }
+        }
+        // Exercise the actual app layout, including narrow panes, zoom and no-wrap mode.
+        for (width, size, wrap, dark) in [(1100.0, 16.0, true, true), (700.0, 22.0, false, false)] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(None, 72, false, true);
+            app.document.text = "# Preview title\n\nA paragraph below the heading.\n\n```rust\nlet answer = 42;\n```\n\n| Name | Value |\n| --- | --- |\n| Result | Forty-two |\n\n- Parent\n  - Nested child\n".into();
+            app.font_size = size;
+            app.wrap = wrap;
+            app.appearance = if dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            app.refresh();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 1000.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| app.draw(ctx),
+                );
+                texts.clear();
+                for shape in &output.shapes {
+                    collect(&shape.shape, &mut texts);
+                }
+            }
+            let find = |label: &str| {
+                texts
+                    .iter()
+                    .find(|text| text.galley.text() == label)
+                    .unwrap_or_else(|| panic!("Missing rendered text: {label}"))
+            };
+            let editor = find("DOCUMENT");
+            let preview = find("MARKDOWN PREVIEW");
+            assert!((editor.pos.y - preview.pos.y).abs() < 1.0);
+            assert!((preview.pos.x - (width + editor.pos.x) * 0.5).abs() < 25.0);
+            let title = find("Preview title");
+            let paragraph = find("A paragraph below the heading.");
+            let code = find("let answer = 42;");
+            assert!(title.pos.y > preview.pos.y);
+            assert!(paragraph.pos.y >= title.pos.y + title.galley.size().y);
+            assert!(code.pos.y > paragraph.pos.y);
+            for text in [
+                title,
+                paragraph,
+                code,
+                find("Forty-two"),
+                find("Nested child"),
+            ] {
+                assert!(text.pos.x >= preview.pos.x);
+                assert!(
+                    text.pos.x + text.galley.size().x <= width,
+                    "Text outside preview: {}",
+                    text.galley.text()
+                );
+            }
+            assert!(title.galley.size().y > paragraph.galley.rows[0].size.y);
+            // Replacing the source must update the preview while retaining its cache.
+            app.document.text = "# Updated document".into();
+            app.refresh();
+            let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+            texts.clear();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut texts);
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.galley.text() == "Updated document")
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.galley.text() == "Preview title")
+            );
+        }
+    }
+    #[test]
+    fn read_only_keeps_text_and_allows_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, true, false);
+        app.document.text = "Original".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("changed".into())]);
+        assert_eq!(app.document.text, "Original");
+        app.document.pending_selection = Some(0..8);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.document.selection, 0..8);
+    }
+    #[test]
+    fn replace_all_unicode_offsets() {
+        let mut app = App::new(None, 72, false, false);
+        app.document.text = "世界 A a 世界".into();
+        app.query = "a".into();
+        app.replacement = "🦀".into();
+        app.search_dirty = true;
+        app.replace(true, &egui::Context::default());
+        assert_eq!(app.document.text, "世界 🦀 🦀 世界");
+    }
+    #[test]
+    fn dirty_document_requires_decision() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        app.document.text = "keep this".into();
+        app.changed();
+        app.request(Action::Close, &ctx);
+        assert!(app.pending.is_some());
+        assert_eq!(app.document.text, "keep this");
+    }
+    #[test]
+    fn keyboard_undo_redo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("hello".into())]);
+        let key = |shift| egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                command: true,
+                mac_cmd: cfg!(target_os = "macos"),
+                ctrl: !cfg!(target_os = "macos"),
+                shift,
+                ..Default::default()
+            },
+        };
+        frame(&mut app, &ctx, vec![key(false)]);
+        assert_eq!(app.document.text, "");
+        frame(&mut app, &ctx, vec![key(true)]);
+        assert_eq!(app.document.text, "hello");
+    }
+    #[test]
+    fn wrap_is_seventy_two_columns() {
+        let ctx = egui::Context::default();
+        let mut text = "a".repeat(144);
+        let mut lengths = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1200.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let font = FontId::monospace(16.0);
+                    let width = ui.fonts_mut(|f| f.glyph_width(&font, 'M')) * 72.0;
+                    let output = TextEdit::multiline(&mut text)
+                        .font(font)
+                        .desired_width(width)
+                        .show(ui);
+                    lengths = output.galley.rows.iter().map(|r| r.glyphs.len()).collect();
+                });
+            },
+        );
+        assert_eq!(lengths, vec![72, 72]);
+    }
+    #[test]
+    fn replace_all_has_its_own_undo_point() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("first first".into())],
+        );
+        app.query = "first".into();
+        app.replacement = "second".into();
+        app.replace(true, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    command: true,
+                    mac_cmd: cfg!(target_os = "macos"),
+                    ctrl: !cfg!(target_os = "macos"),
+                    ..Default::default()
+                },
+            }],
+        );
+        assert_eq!(app.document.text, "first first");
+    }
+}

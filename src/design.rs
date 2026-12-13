@@ -1,0 +1,374 @@
+//! macOS-inspired colors and small, consistently sized controls.
+use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextStyle};
+
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub canvas: Color32,
+    pub sidebar: Color32,
+    pub chrome: Color32,
+    pub text: Color32,
+    pub secondary: Color32,
+    pub line: Color32,
+    pub selection: Color32,
+    pub hover: Color32,
+    pub find_match: Color32,
+    pub selected_match: Color32,
+    pub accent: Color32,
+}
+impl Palette {
+    pub fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                canvas: Color32::from_rgb(28, 28, 30),
+                sidebar: Color32::from_rgb(38, 38, 41),
+                chrome: Color32::from_rgb(44, 44, 46),
+                text: Color32::from_rgb(240, 240, 243),
+                secondary: Color32::from_rgb(166, 166, 174),
+                line: Color32::from_white_alpha(22),
+                selection: Color32::from_rgb(61, 64, 72),
+                find_match: Color32::from_rgb(112, 74, 8),
+                selected_match: Color32::from_rgb(150, 91, 0),
+                hover: Color32::from_white_alpha(12),
+                accent: Color32::from_rgb(80, 158, 255),
+            }
+        } else {
+            Self {
+                canvas: Color32::WHITE,
+                sidebar: Color32::from_rgb(242, 242, 245),
+                chrome: Color32::from_rgb(247, 247, 249),
+                text: Color32::from_rgb(29, 29, 31),
+                secondary: Color32::from_rgb(105, 105, 113),
+                line: Color32::from_black_alpha(22),
+                selection: Color32::from_rgb(217, 226, 239),
+                find_match: Color32::from_rgb(255, 220, 128),
+                selected_match: Color32::from_rgb(255, 178, 35),
+                hover: Color32::from_black_alpha(8),
+                accent: Color32::from_rgb(0, 100, 210),
+            }
+        }
+    }
+    pub fn frame(self) -> egui::Frame {
+        egui::Frame::new()
+            .fill(self.chrome)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+    }
+}
+pub fn apply(ctx: &egui::Context, appearance: Appearance) -> Palette {
+    let dark = match appearance {
+        Appearance::System => ctx.system_theme().unwrap_or(egui::Theme::Light) == egui::Theme::Dark,
+        Appearance::Light => false,
+        Appearance::Dark => true,
+    };
+    let palette = Palette::new(dark);
+    let mut style = egui::Style::default();
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = palette.canvas;
+    visuals.window_fill = palette.chrome;
+    visuals.extreme_bg_color = palette.canvas;
+    visuals.faint_bg_color = palette.sidebar;
+    visuals.override_text_color = Some(palette.text);
+    visuals.weak_text_color = Some(palette.secondary);
+    visuals.selection.bg_fill = if dark {
+        Color32::from_rgb(40, 81, 135)
+    } else {
+        Color32::from_rgb(192, 219, 254)
+    };
+    visuals.selection.stroke = Stroke::new(1.0, palette.text);
+    visuals.hyperlink_color = palette.accent;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.5, palette.line);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
+    visuals.widgets.inactive.weak_bg_fill = palette.chrome;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(0.5, palette.line);
+    visuals.widgets.hovered.weak_bg_fill = palette.selection;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.line);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
+    visuals.widgets.active.weak_bg_fill = palette.selection;
+    visuals.text_cursor.stroke = Stroke::new(1.5, palette.accent);
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(5);
+    }
+    style.visuals = visuals;
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(11.0));
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(9.0, 5.0);
+    style.spacing.interact_size.y = 28.0;
+    style.animation_time = 0.15;
+    ctx.set_style(style);
+    palette
+}
+
+pub fn install_fonts(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut fonts = egui::FontDefinitions::default();
+        for (name, path, family) in [
+            (
+                "macos-ui",
+                "/System/Library/Fonts/SFNS.ttf",
+                egui::FontFamily::Proportional,
+            ),
+            (
+                "macos-editor",
+                "/System/Library/Fonts/Menlo.ttc",
+                egui::FontFamily::Monospace,
+            ),
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(name.into(), egui::FontData::from_owned(bytes).into());
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .insert(0, name.into());
+            }
+        }
+        ctx.set_fonts(fonts);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = ctx;
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Sidebar,
+    Search,
+    File,
+    Plus,
+    Close,
+}
+pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    let center = rect.center();
+    let rect = egui::Rect::from_center_size(center, egui::vec2(15.0, 15.0));
+    match icon {
+        Icon::Sidebar => {
+            painter.rect_stroke(
+                rect.shrink2(egui::vec2(0.0, 1.5)),
+                2,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    rect.left_top() + egui::vec2(5.0, 2.0),
+                    rect.left_bottom() + egui::vec2(5.0, -2.0),
+                ],
+                stroke,
+            );
+        }
+        Icon::Search => {
+            let c = center - egui::vec2(2.0, 2.0);
+            painter.circle_stroke(c, 4.5, stroke);
+            painter.line_segment(
+                [c + egui::vec2(3.3, 3.3), center + egui::vec2(6.0, 6.0)],
+                stroke,
+            );
+        }
+        Icon::File => {
+            painter.rect_stroke(
+                rect.shrink2(egui::vec2(2.0, 0.0)),
+                1,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for y in [-2.0, 2.0, 5.0] {
+                painter.line_segment(
+                    [center + egui::vec2(-2.5, y), center + egui::vec2(2.5, y)],
+                    stroke,
+                );
+            }
+        }
+        Icon::Plus => {
+            painter.line_segment(
+                [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center - egui::vec2(0.0, 5.0), center + egui::vec2(0.0, 5.0)],
+                stroke,
+            );
+        }
+        Icon::Close => {
+            painter.line_segment(
+                [center - egui::vec2(3.5, 3.5), center + egui::vec2(3.5, 3.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center - egui::vec2(3.5, -3.5),
+                    center + egui::vec2(3.5, -3.5),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, 5, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    paint_icon(ui.painter(), rect, icon, ui.visuals().text_color());
+    response.on_hover_text(label)
+}
+
+/// A full-width, left-aligned file row, independent of font glyph coverage.
+pub fn file_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    path: &str,
+    selected: bool,
+    dirty: bool,
+    closeable: bool,
+    palette: Palette,
+) -> (egui::Response, bool) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, ui.is_enabled(), name)
+    });
+    let fill = if selected {
+        palette.selection
+    } else if response.hovered() {
+        palette.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let alpha =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.15);
+    ui.painter().rect_filled(rect, 5, fill);
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    paint_icon(ui.painter(), icon_rect, Icon::File, palette.secondary);
+    let text = egui::WidgetText::from(RichText::new(name).size(13.0));
+    let galley = text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (rect.width() - 65.0).max(1.0),
+        FontId::proportional(13.0),
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        palette.text,
+    );
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 14.0, rect.center().y),
+        egui::vec2(22.0, 22.0),
+    );
+    let mut close = false;
+    if closeable {
+        let close_response =
+            ui.interact(close_rect, response.id.with("close"), egui::Sense::click());
+        close_response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                format!("Close {name}"),
+            )
+        });
+        close = close_response.clicked();
+        if close_response.hovered() || close_response.has_focus() {
+            ui.painter().rect_filled(close_rect, 4, palette.hover);
+        }
+        if response.hovered() || close_response.has_focus() || alpha > 0.0 {
+            paint_icon(
+                ui.painter(),
+                close_rect,
+                Icon::Close,
+                palette.secondary.gamma_multiply(alpha.max(0.5)),
+            );
+        } else if dirty {
+            ui.painter()
+                .circle_filled(close_rect.center(), 3.0, palette.secondary);
+        }
+        close_response.on_hover_text(if dirty {
+            "Unsaved changes · Close file"
+        } else {
+            "Close file"
+        });
+    }
+    (response.on_hover_text(path), close)
+}
+
+pub fn find_layout(
+    matches: &[std::ops::Range<usize>],
+    font_size: f32,
+    palette: Palette,
+) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley> {
+    // TextEdit lays out again after editing. Only the initial text is
+    // guaranteed to match the cached UTF-8 byte offsets.
+    let mut ranges = Some(matches);
+    move |ui, text, width| {
+        let mut job = egui::text::LayoutJob::simple(
+            text.as_str().to_owned(),
+            FontId::monospace(font_size),
+            palette.text,
+            width,
+        );
+        if let Some(matches) = ranges.take() {
+            highlight_matches(&mut job, matches, palette.find_match);
+        }
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    }
+}
+
+fn highlight_matches(
+    job: &mut egui::text::LayoutJob,
+    matches: &[std::ops::Range<usize>],
+    amber: Color32,
+) {
+    let plain = job.sections.remove(0);
+    let mut start = 0;
+    for range in matches {
+        if start < range.start {
+            job.sections.push(egui::text::LayoutSection {
+                byte_range: start..range.start,
+                ..plain.clone()
+            });
+        }
+        let mut section = plain.clone();
+        section.byte_range = range.clone();
+        section.format.background = amber;
+        job.sections.push(section);
+        start = range.end;
+    }
+    if start < job.text.len() {
+        job.sections.push(egui::text::LayoutSection {
+            byte_range: start..job.text.len(),
+            ..plain
+        });
+    }
+}

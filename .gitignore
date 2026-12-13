@@ -1,0 +1,11 @@
+# Cargo build output and Rust backup files
+/target/
+**/*.rs.bk
+
+# Packaged app and local samples
+/dist/
+/test_files/
+
+# Editor and macOS metadata
+*.swp
+.DS_Store

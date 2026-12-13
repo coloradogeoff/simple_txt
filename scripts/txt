@@ -1,0 +1,12 @@
+#!/bin/sh
+# Run the standalone GUI without occupying the calling terminal.
+set -eu
+binary="${TXT_APP:-$HOME/Applications/txt.app}/Contents/MacOS/txt"
+if [ ! -x "$binary" ]; then
+    printf 'txt: application not installed at %s\nRun install.sh from the txt project.\n' "$binary" >&2
+    exit 1
+fi
+for arg in "$@"; do
+    case "$arg" in --help|-h|--version|-V) exec "$binary" "$@" ;; esac
+done
+nohup "$binary" "$@" > "${TMPDIR:-/tmp}/txt-$(id -u).log" 2>&1 < /dev/null &

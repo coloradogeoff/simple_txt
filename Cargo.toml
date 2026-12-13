@@ -1,0 +1,23 @@
+[package]
+name = "txt"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, soft-wrapping terminal text and Markdown editor"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+rfd = "0.17"
+arboard = "3.7"
+egui_commonmark = { version = "0.22", default-features = false, features = ["better_syntax_highlighting"] }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
