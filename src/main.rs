@@ -385,6 +385,8 @@ impl App {
                                 egui::ScrollArea::vertical()
                                     .id_salt("recent-list")
                                     .max_height(recent_height)
+                                    // Grow to fit instead of keeping the collapsed height.
+                                    .min_scrolled_height(recent_height)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         egui::CollapsingHeader::new(
@@ -1634,6 +1636,13 @@ impl App {
                                                 if output.response.changed() {
                                                     self.changed();
                                                 }
+                                                if self.wrap {
+                                                    design::wrap_guide(
+                                                        ui.painter(),
+                                                        output.galley_pos.x + target + 1.0,
+                                                        palette,
+                                                    );
+                                                }
                                                 links::show(
                                                     ui,
                                                     &output,
@@ -2456,6 +2465,80 @@ mod tests {
                 found.iter().any(|(t, _)| t.trim() == text),
                 "Missing: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn expanded_recent_files_keep_their_heading_in_view() {
+        for count in [2, 10] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(None, 72, false, false);
+            for index in (0..count).rev() {
+                app.recent
+                    .record(PathBuf::from(format!("/txt-missing/r{index}.txt")));
+            }
+            click_label(&mut app, &ctx, "RECENT FILES");
+            for _ in 0..30 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let output = frame(&mut app, &ctx, vec![]);
+            let visible = |label: &str| {
+                output.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        t.galley.text() == label
+                            && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                    }
+                    _ => false,
+                })
+            };
+            assert!(visible("OPEN FILES") && visible("RECENT FILES"));
+            assert!(visible("r0.txt") && visible("r1.txt"), "{count} files");
+        }
+    }
+
+    #[test]
+    fn wrap_guide_marks_the_wrap_position_only_when_wrapping() {
+        for view in [View::Editor, View::Split] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(None, 30, false, false);
+            app.document.view = view;
+            app.document.text = "x".repeat(200);
+            app.refresh();
+            // Short vertical dashes, all at one position.
+            let guide = |output: &egui::FullOutput| {
+                let mut found: Vec<f32> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::LineSegment { points: [a, b], .. }
+                            if a.x == b.x && (b.y - a.y).abs() <= 2.5 =>
+                        {
+                            Some(a.x)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                found.dedup();
+                found
+            };
+            frame(&mut app, &ctx, vec![]);
+            let output = frame(&mut app, &ctx, vec![]);
+            let text_right = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().len() == 200 => {
+                        assert_eq!(t.galley.rows[0].glyphs.len(), 30);
+                        Some(t.pos.x + t.galley.rows[0].size.x)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let x = guide(&output);
+            assert_eq!(x.len(), 1);
+            assert!((0.0..3.0).contains(&(x[0] - text_right)));
+            app.wrap = false;
+            assert!(guide(&frame(&mut app, &ctx, vec![])).is_empty());
         }
     }
 

@@ -269,6 +269,17 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response
     response.on_hover_text(label)
 }
 
+/// A light dotted line where soft wrap breaks the text.
+pub fn wrap_guide(painter: &egui::Painter, x: f32, palette: Palette) {
+    let clip = painter.clip_rect();
+    painter.extend(egui::Shape::dashed_line(
+        &[egui::pos2(x, clip.top()), egui::pos2(x, clip.bottom())],
+        Stroke::new(1.0_f32, palette.secondary.gamma_multiply(0.5)),
+        2.0,
+        4.0,
+    ));
+}
+
 fn line_number_font(font_size: f32) -> FontId {
     FontId::monospace(font_size * 0.8)
 }
