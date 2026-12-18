@@ -268,6 +268,31 @@ impl App {
         Ok(())
     }
 
+    /// Copies the current document, with any unsaved edits, to a new file and opens it.
+    fn duplicate_current(&mut self) {
+        let Some(file) = &self.document.file else {
+            return;
+        };
+        let taken = |path: &Path| {
+            self.other_documents
+                .iter()
+                .any(|d| d.file.as_ref().is_some_and(|f| f.path == path))
+        };
+        match file.duplicate(&self.document.text, taken) {
+            Ok(copy) => {
+                self.recent.record(copy.path.clone());
+                let mut document = Document::blank(self.next_id, false);
+                self.next_id += 1;
+                document.view = self.document.view;
+                document.text = self.document.text.clone();
+                document.file = Some(copy);
+                self.activate(document);
+                self.message = "Duplicated".into();
+            }
+            Err(e) => self.error = Some(format!("Could not duplicate the file: {e}")),
+        }
+    }
+
     fn rename_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.rename.take() else {
             return;
@@ -324,6 +349,7 @@ impl App {
         let mut selected = None;
         let mut close = None;
         let mut rename = None;
+        let mut duplicate = None;
         let mut recent_path = None;
         let mut forget = None;
         let mut clear_recent = false;
@@ -429,6 +455,10 @@ impl App {
                                                 rename = Some(document.id);
                                                 ui.close();
                                             }
+                                            if ui.button("Duplicate").clicked() {
+                                                duplicate = Some(document.id);
+                                                ui.close();
+                                            }
                                         });
                                         if response.double_clicked() {
                                             rename = Some(document.id);
@@ -455,6 +485,10 @@ impl App {
                 select_stem: true,
                 error: None,
             });
+        }
+        if let Some(id) = duplicate {
+            self.switch_document(id);
+            self.duplicate_current();
         }
         if let Some(id) = close {
             self.switch_document(id);
@@ -2482,6 +2516,41 @@ mod tests {
         assert!(app.rename.is_none());
         std::fs::remove_file(new).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sidebar_duplicate_copies_edits_and_leaves_the_original_alone() {
+        let dir = std::env::temp_dir().join(format!("txt-sidebar-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let source = dir.join("notes.md");
+        std::fs::write(&source, "original").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(Some(source.clone()), 72, false, false);
+        let id = app.document.id;
+        app.document.text = "edited".into();
+        app.changed();
+        click_label_with(&mut app, &ctx, "notes.md", egui::PointerButton::Secondary);
+        click_label(&mut app, &ctx, "Duplicate");
+        assert!(app.error.is_none());
+        let copy = dir.join("notes copy.md");
+        assert_eq!(app.document.name(), "notes copy.md");
+        assert_eq!(app.document.view, View::Split);
+        assert_eq!(app.document.text, "edited");
+        assert!(!app.document.dirty);
+        assert_eq!(app.recent.paths[0], copy);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "edited");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
+        // The copy saves to its own file; the original keeps its unsaved edits.
+        app.document.text = "copy only".into();
+        app.changed();
+        assert!(app.save(false));
+        app.switch_document(id);
+        assert!(app.document.dirty);
+        assert_eq!(app.document.text, "edited");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "copy only");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

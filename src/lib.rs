@@ -105,6 +105,40 @@ impl FileState {
         self.path = target;
         Ok(())
     }
+    /// Writes `text` to a new file beside this one, named like Finder's copies.
+    /// Never replaces a file, and passes over any path that is `taken`.
+    pub fn duplicate(&self, text: &str, taken: impl Fn(&Path) -> bool) -> io::Result<Self> {
+        let bytes = self.bytes(text);
+        for number in 1..1000 {
+            let path = self.path.with_file_name(copy_name(&self.path, number));
+            if taken(&path) {
+                continue;
+            }
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let result = (|| {
+                if let Ok(m) = fs::metadata(&self.path) {
+                    file.set_permissions(m.permissions())?;
+                }
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })();
+            if let Err(e) = result {
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+            return Ok(Self {
+                path,
+                original: Some(bytes),
+                crlf: self.crlf,
+                bom: self.bom,
+            });
+        }
+        Err(io::Error::other("Too many copies of this file."))
+    }
     pub fn save(&mut self, text: &str) -> io::Result<()> {
         let current = match fs::read(&self.path) {
             Ok(v) => Some(v),
@@ -148,9 +182,66 @@ impl FileState {
     }
 }
 
+/// "notes.txt" becomes "notes copy.txt", then "notes copy 2.txt" and so on.
+/// A copy of a copy continues the numbering.
+fn copy_name(path: &Path, number: usize) -> std::ffi::OsString {
+    let stem = path.file_stem().unwrap_or_default();
+    let mut name = stem.to_os_string();
+    if let Some(stem) = stem.to_str() {
+        let unnumbered = stem
+            .rsplit_once(' ')
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(stem, |(rest, _)| rest);
+        if let Some(base) = unnumbered.strip_suffix(" copy").filter(|b| !b.is_empty()) {
+            name = base.into();
+        }
+    }
+    name.push(" copy");
+    if number > 1 {
+        name.push(format!(" {number}"));
+    }
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duplicate_keeps_encoding_and_never_overwrites() {
+        for (name, number, expected) in [
+            ("notes.txt", 1, "notes copy.txt"),
+            ("notes.txt", 2, "notes copy 2.txt"),
+            ("notes copy.txt", 2, "notes copy 2.txt"),
+            ("notes copy 2.txt", 3, "notes copy 3.txt"),
+            ("report 2026.md", 1, "report 2026 copy.md"),
+            ("README", 1, "README copy"),
+            (".env", 1, ".env copy"),
+            (" copy.txt", 1, " copy copy.txt"),
+        ] {
+            assert_eq!(copy_name(Path::new(name), number), expected);
+        }
+        let dir = std::env::temp_dir().join(format!("txt-duplicate-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("notes.txt");
+        fs::write(&source, b"\xef\xbb\xbfone\r\ntwo\r\n").unwrap();
+        fs::write(dir.join("notes copy.txt"), "keep").unwrap();
+        let (file, text) = FileState::load(&source).unwrap();
+        let open = file.path.with_file_name("notes copy 2.txt");
+        let copy = file.duplicate(&format!("X{text}"), |p| p == open).unwrap();
+        assert_eq!(copy.path.file_name().unwrap(), "notes copy 3.txt");
+        assert!(!copy.dirty(&format!("X{text}")));
+        assert_eq!(
+            fs::read(&copy.path).unwrap(),
+            b"\xef\xbb\xbfXone\r\ntwo\r\n"
+        );
+        assert_eq!(fs::read(dir.join("notes copy.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(&source).unwrap(), b"\xef\xbb\xbfone\r\ntwo\r\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn rename_rejects_conflicts_and_paths() {
         let dir = std::env::temp_dir().join(format!("txt-conflicts-{}", std::process::id()));
