@@ -145,6 +145,9 @@ struct App {
     error: Option<String>,
     message: String,
     help: bool,
+    cheatsheet: bool,
+    cheatsheet_copied: Option<&'static str>,
+    cheatsheet_cache: markdown::Cache,
     goto_open: bool,
     goto: String,
     focus: bool,
@@ -188,6 +191,9 @@ impl App {
             error: None,
             message: "Ready".into(),
             help: false,
+            cheatsheet: false,
+            cheatsheet_copied: None,
+            cheatsheet_cache: markdown::Cache::default(),
             goto_open: false,
             goto: String::new(),
             focus: true,
@@ -300,6 +306,8 @@ impl App {
         let mut close = None;
         let mut rename = None;
         let mut recent_path = None;
+        let mut forget = None;
+        let mut clear_recent = false;
         let enabled = self.actions_enabled();
         egui::SidePanel::left("files-sidebar")
             .default_width(224.0)
@@ -331,16 +339,29 @@ impl App {
                                             .unwrap_or(path.as_os_str())
                                             .to_string_lossy();
                                         ui.push_id(path, |ui| {
-                                            let (response, _) = design::file_row(
+                                            let (response, removed) = design::file_row(
                                                 ui,
                                                 &name,
                                                 &path.display().to_string(),
                                                 false,
                                                 false,
-                                                false,
+                                                Some("Remove from Recent Files"),
                                                 palette,
                                             );
-                                            if response.clicked() {
+                                            let mut remove = removed;
+                                            response.context_menu(|ui| {
+                                                if ui.button("Remove from Recent Files").clicked() {
+                                                    remove = true;
+                                                    ui.close();
+                                                }
+                                                if ui.button("Clear Recent Files").clicked() {
+                                                    clear_recent = true;
+                                                    ui.close();
+                                                }
+                                            });
+                                            if remove {
+                                                forget = Some(path.clone());
+                                            } else if response.clicked() {
                                                 recent_path = Some(path.clone());
                                             }
                                         });
@@ -380,7 +401,7 @@ impl App {
                                         &path,
                                         document.id == self.document.id,
                                         document.dirty,
-                                        true,
+                                        Some("Close file"),
                                         palette,
                                     );
                                     if document.file.is_some() && !document.read_only {
@@ -419,6 +440,12 @@ impl App {
         if let Some(id) = close {
             self.switch_document(id);
             self.request(Action::Close, ctx);
+        }
+        if let Some(path) = forget {
+            self.recent.paths.retain(|p| p != &path);
+        }
+        if clear_recent {
+            self.recent.paths.clear();
         }
         if let Some(path) = recent_path {
             self.open_recent(path);
@@ -936,6 +963,7 @@ impl App {
             self.find_open = false;
             self.goto_open = false;
             self.help = false;
+            self.cheatsheet = false;
             self.text_options_open = false;
             self.focus = true;
         }
@@ -989,6 +1017,13 @@ impl App {
                     for path in &self.recent.paths {
                         if ui.button(path.display().to_string()).clicked() {
                             selected = Some(path.clone());
+                        }
+                    }
+                    if !self.recent.paths.is_empty() {
+                        ui.separator();
+                        if ui.button("Clear Recent Files").clicked() {
+                            self.recent.paths.clear();
+                            ui.close();
                         }
                     }
                     if let Some(path) = selected {
@@ -1126,9 +1161,20 @@ impl App {
                     ui.close();
                 }
             });
-            if ui.button("Help").clicked() {
-                self.help = !self.help;
-            }
+            ui.menu_button("Help", |ui| {
+                if ui
+                    .add(egui::Button::new("Keyboard Shortcuts").shortcut_text("F1"))
+                    .clicked()
+                {
+                    self.help = true;
+                    ui.close();
+                }
+                if ui.button("Markdown Cheatsheet").clicked() {
+                    self.cheatsheet = true;
+                    self.cheatsheet_copied = None;
+                    ui.close();
+                }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let response = ui
                     .add(egui::Button::new("Settings").frame(false))
@@ -1599,6 +1645,27 @@ impl App {
                 ui.separator(); ui.label("Drag files into the window to open them. Soft wrapping changes display only; saved lines stay intact.");
             });
         }
+        if self.cheatsheet {
+            let mut copied = None;
+            egui::Window::new("Markdown Cheatsheet")
+                .open(&mut self.cheatsheet)
+                .default_size([640.0, 520.0])
+                .min_width(520.0)
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    ui.label(match self.cheatsheet_copied {
+                        Some(name) => format!("Copied: {name}. Paste it into your document."),
+                        None => "Click an example to copy it.".into(),
+                    });
+                    copied = markdown::cheatsheet(ui, &mut self.cheatsheet_cache);
+                });
+            if let Some((name, source)) = copied {
+                ctx.copy_text(source.into());
+                self.cheatsheet_copied = Some(name);
+                // Return to the editor, ready to paste.
+                self.focus = true;
+            }
+        }
         self.rename_dialog(ctx);
         if let Some(action) = self.pending.clone() {
             let modal = egui::Modal::new(Id::new("unsaved")).show(ctx, |ui| {
@@ -1828,6 +1895,152 @@ mod tests {
         }
         click_label(&mut app, &ctx, "README.md");
         assert_eq!(app.document.name(), "README.md");
+    }
+
+    #[test]
+    fn cheatsheet_renders_examples_and_copies_them() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        click_label(&mut app, &ctx, "Help");
+        click_label(&mut app, &ctx, "Markdown Cheatsheet");
+        for _ in 0..15 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let output = frame(&mut app, &ctx, vec![]);
+        let mut found = Vec::new();
+        for shape in &output.shapes {
+            texts(&shape.shape, &mut found);
+        }
+        // egui paints a warning over widgets whose ids collide.
+        assert!(!found.iter().any(|(text, _)| text.contains("use of")));
+        let rect = |label: &str| {
+            found
+                .iter()
+                .find(|(text, _)| text.trim() == label)
+                .unwrap_or_else(|| panic!("Missing: {label} in {found:?}"))
+                .1
+        };
+        for (source, rendered) in [("**bold**", "bold"), ("*italic*", "italic")] {
+            assert!(rect(rendered).left() > rect(source).right());
+            assert!((rect(rendered).center().y - rect(source).center().y).abs() < 20.0);
+        }
+        let pos = rect("**bold**").center();
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), event(true)],
+        );
+        let output = frame(&mut app, &ctx, vec![event(false)]);
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == "**bold**"))
+        );
+        // The editor is ready for the paste while the cheatsheet stays open.
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Paste("**bold**".into())]);
+        assert_eq!(app.document.text, "**bold**");
+        assert!(app.cheatsheet);
+        // Every example renders without id collisions, including those below the fold.
+        let mut cache = markdown::Cache::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(900.0, 3000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    markdown::cheatsheet(ui, &mut cache);
+                });
+            },
+        );
+        found.clear();
+        for shape in &output.shapes {
+            texts(&shape.shape, &mut found);
+        }
+        assert!(!found.iter().any(|(text, _)| text.contains("use of")));
+        for (name, source) in markdown::EXAMPLES {
+            for text in [name, source] {
+                assert!(found.iter().any(|(t, _)| t == text), "Missing: {text}");
+            }
+        }
+        for text in ["Subsection", "Nested", "let answer = 42;", "Pears", "Below"] {
+            assert!(
+                found.iter().any(|(t, _)| t.trim() == text),
+                "Missing: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn recent_files_can_be_removed_or_cleared() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        let path = |name: &str| PathBuf::from("/txt-missing").join(name);
+        for name in ["c.txt", "b.txt", "a.txt"] {
+            app.recent.record(path(name));
+        }
+        let settle = |app: &mut App| {
+            for _ in 0..15 {
+                frame(app, &ctx, vec![]);
+            }
+        };
+        click_label(&mut app, &ctx, "RECENT FILES");
+        settle(&mut app);
+        // The × sits at the right edge of the row.
+        let output = frame(&mut app, &ctx, vec![]);
+        let row = label_position(&output, "a.txt").unwrap();
+        let right = egui::panel::PanelState::load(&ctx, Id::new("files-sidebar"))
+            .unwrap()
+            .rect
+            .right();
+        let pos = egui::pos2(right - 8.0 - 14.0, row.y);
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), event(true)],
+        );
+        frame(&mut app, &ctx, vec![event(false)]);
+        assert_eq!(app.recent.paths, vec![path("b.txt"), path("c.txt")]);
+        // Removing must not also try to open the (missing) file.
+        assert!(app.error.is_none());
+        settle(&mut app);
+        click_label_with(&mut app, &ctx, "b.txt", egui::PointerButton::Secondary);
+        click_label(&mut app, &ctx, "Remove from Recent Files");
+        assert_eq!(app.recent.paths, vec![path("c.txt")]);
+        settle(&mut app);
+        click_label_with(&mut app, &ctx, "c.txt", egui::PointerButton::Secondary);
+        click_label(&mut app, &ctx, "Clear Recent Files");
+        assert!(app.recent.paths.is_empty());
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(label_position(&output, "RECENT FILES").is_none());
+        assert!(app.error.is_none());
     }
 
     fn click_label(app: &mut App, ctx: &egui::Context, label: &str) {

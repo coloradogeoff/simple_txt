@@ -40,11 +40,12 @@ A nonexistent filename opens an empty document and is created when you save. Pat
 - A resizable left sidebar lists open documents in full-width rows with subtle selection and an unsaved-change dot. Hover over a row to reveal its close button. Click a file to switch; its selection, undo history, and scroll position stay separate. Hide/show the sidebar with ⌘⇧B, and switch files with Ctrl+Tab / Ctrl+Shift+Tab.
 - Under **Open Files**, double-click a filename or right-click it and choose **Rename…**. Type a new name and press Return, or Esc to cancel. The extension stays in place unless you edit it. Renaming keeps unsaved edits in memory. Use Save As for untitled documents.
 - New, Open, Save, Save As, and drag files into the window. New and Open retain your other documents and their unsaved edits.
-- The 10 most recently opened or saved files appear under **Recent Files** above **Open Files** in the sidebar and in File → Open Recent. Recent Files starts collapsed on each launch. The list is saved across launches, with the most recent first. Hover over a filename to see its full path.
+- The 10 most recently opened or saved files appear under **Recent Files** above **Open Files** in the sidebar and in File → Open Recent. Recent Files starts collapsed on each launch. The list is saved across launches, with the most recent first. Hover over a filename to see its full path, or to reveal the × that removes it from the list. Right-click a recent file, or use File → Open Recent, to choose **Clear Recent Files**. Removing entries never deletes the files.
 - Window position and size are restored on the next launch using eframe’s native window persistence; saved placement is adjusted to available monitors.
 - Standard selection, word navigation, clipboard, undo and redo through egui's text editor.
 - Find highlights all matches in amber while the search bar is open. Previous and Next select a match in deeper amber. Replace one match or all matches.
 - The status bar shows the current file’s full path, with your home folder as `~`. Long paths are shortened from the start so the filename stays visible. Hover for the complete path, click to copy it, or right-click for **Copy Path** and, on macOS, **Reveal in Finder**.
+- **Help → Markdown Cheatsheet** opens a floating window showing common Markdown beside how it renders. Click an example to copy it, then paste it into your document.
 - Go to line, line/column and word counts, modified-file marker.
 - A compact toolbar provides Find, Editor/Split/Preview views, and a Settings popover. Advanced controls stay out of the writing area. Find shows replacement controls on demand.
 - System, Light, and Dark appearances with separate surface colors; macOS system UI fonts and Menlo for editing (with portable font fallbacks). The editor is a continuous canvas without an inset black box.
@@ -76,8 +77,8 @@ Use Command on macOS and Ctrl on other platforms.
 | Cmd+Comma | Settings |
 | Cmd+Plus / Cmd+Minus | Change font size |
 | Cmd+W / Cmd+Q | Close current file / Quit |
-| F1 | Help |
-| Escape | Close search/help/go-to-line |
+| F1 | Keyboard shortcuts |
+| Escape | Close search/help/cheatsheet/go-to-line |
 
 ## Implementation and upstream projects
 

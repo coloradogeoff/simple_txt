@@ -248,7 +248,7 @@ pub fn file_row(
     path: &str,
     selected: bool,
     dirty: bool,
-    closeable: bool,
+    close_label: Option<&str>,
     palette: Palette,
 ) -> (egui::Response, bool) {
     let (rect, response) =
@@ -289,14 +289,14 @@ pub fn file_row(
         egui::vec2(22.0, 22.0),
     );
     let mut close = false;
-    if closeable {
+    if let Some(label) = close_label {
         let close_response =
             ui.interact(close_rect, response.id.with("close"), egui::Sense::click());
         close_response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 ui.is_enabled(),
-                format!("Close {name}"),
+                format!("{label}: {name}"),
             )
         });
         close = close_response.clicked();
@@ -315,9 +315,9 @@ pub fn file_row(
                 .circle_filled(close_rect.center(), 3.0, palette.secondary);
         }
         close_response.on_hover_text(if dirty {
-            "Unsaved changes · Close file"
+            format!("Unsaved changes · {label}")
         } else {
-            "Close file"
+            label.to_owned()
         });
     }
     (response.on_hover_text(path), close)
