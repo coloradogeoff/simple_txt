@@ -46,6 +46,7 @@ A nonexistent filename opens an empty document and is created when you save. Pat
 - Find highlights all matches in amber while the search bar is open. Previous and Next select a match in deeper amber. Replace one match or all matches.
 - The status bar shows the current file’s full path, with your home folder as `~`. Long paths are shortened from the start so the filename stays visible. Hover for the complete path, click to copy it, or right-click for **Copy Path** and, on macOS, **Reveal in Finder**.
 - **Help → Markdown Cheatsheet** opens a floating window showing common Markdown beside how it renders. Click an example to copy it, then paste it into your document.
+- Line numbers beside the source, on by default. Wrapped lines are numbered once. Turn off **Show line numbers** in Settings (⌘,) to hide them.
 - Go to line, line/column and word counts, modified-file marker.
 - A compact toolbar provides Find, Editor/Split/Preview views, and a Settings popover. Advanced controls stay out of the writing area. Find shows replacement controls on demand.
 - System, Light, and Dark appearances with separate surface colors; macOS system UI fonts and Menlo for editing (with portable font fallbacks). The editor is a continuous canvas without an inset black box.

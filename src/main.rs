@@ -89,6 +89,7 @@ impl RecentFiles {
 #[serde(default)]
 struct DisplayPreferences {
     check_spelling: bool,
+    line_numbers: bool,
     appearance: Appearance,
     sidebar_visible: bool,
     wrap: bool,
@@ -99,6 +100,7 @@ impl Default for DisplayPreferences {
     fn default() -> Self {
         Self {
             check_spelling: true,
+            line_numbers: true,
             appearance: Appearance::System,
             sidebar_visible: true,
             wrap: true,
@@ -116,6 +118,7 @@ struct RenameDialog {
 struct App {
     rename: Option<RenameDialog>,
     check_spelling: bool,
+    line_numbers: bool,
     #[cfg(target_os = "macos")]
     spelling: finder::Spelling,
     document: Document,
@@ -174,6 +177,7 @@ impl App {
             font_size: 16.0,
             force_preview: preview,
             check_spelling: true,
+            line_numbers: true,
             appearance: Appearance::System,
             sidebar_visible: true,
             last_appearance: None,
@@ -210,6 +214,7 @@ impl App {
             let prefs: DisplayPreferences =
                 eframe::get_value(storage, "display-preferences").unwrap_or_default();
             self.check_spelling = prefs.check_spelling;
+            self.line_numbers = prefs.line_numbers;
             self.appearance = prefs.appearance;
             self.sidebar_visible = prefs.sidebar_visible;
             self.wrap = prefs.wrap;
@@ -517,6 +522,7 @@ impl App {
         {
             self.spelling.reset();
         }
+        ui.checkbox(&mut self.line_numbers, "Show line numbers");
         ui.checkbox(&mut self.wrap, "Soft wrap");
         ui.add_enabled(
             self.wrap,
@@ -1441,8 +1447,13 @@ impl App {
                                             .color(palette.secondary),
                                     );
                                 }
+                                let gutter = if self.line_numbers {
+                                    design::gutter_width(ui, self.document.lines, self.font_size)
+                                } else {
+                                    0.0
+                                };
                                 let target = (self.columns as f32 * char_width)
-                                    .min((editor_width - 30.0).max(char_width));
+                                    .min((editor_width - gutter - 30.0).max(char_width));
                                 egui::ScrollArea::both()
                                     .id_salt(("editor-scroll", self.document.id))
                                     .auto_shrink([false, false])
@@ -1480,7 +1491,12 @@ impl App {
                                             if highlighting {
                                                 editor = editor.layouter(&mut layout);
                                             }
-                                            editor.show(ui)
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                ui.add_space(gutter);
+                                                editor.show(ui)
+                                            })
+                                            .inner
                                         };
                                         let mut output = if self.document.read_only {
                                             build(&mut self.document.text.as_str())
@@ -1495,14 +1511,29 @@ impl App {
                                             self.changed();
                                         }
                                         #[cfg(target_os = "macos")]
-                                        if self.check_spelling
-                                            && let Some((range, choice)) = self.spelling.show(
+                                        let correction = if self.check_spelling {
+                                            self.spelling.show(
                                                 ui,
                                                 &output,
                                                 &self.document.text,
                                                 self.document.read_only,
                                             )
-                                        {
+                                        } else {
+                                            None
+                                        };
+                                        // Painted last, over text scrolled beneath the gutter.
+                                        if self.line_numbers {
+                                            design::line_numbers(
+                                                ui,
+                                                &output.galley,
+                                                output.galley_pos,
+                                                gutter,
+                                                self.font_size,
+                                                palette,
+                                            );
+                                        }
+                                        #[cfg(target_os = "macos")]
+                                        if let Some((range, choice)) = correction {
                                             let end = range.start + choice.len();
                                             self.document.text.replace_range(range, &choice);
                                             self.document.pending_selection = Some(end..end);
@@ -1729,6 +1760,7 @@ impl eframe::App for App {
             "display-preferences",
             &DisplayPreferences {
                 check_spelling: self.check_spelling,
+                line_numbers: self.line_numbers,
                 appearance: self.appearance,
                 sidebar_visible: self.sidebar_visible,
                 wrap: self.wrap,
@@ -1895,6 +1927,80 @@ mod tests {
         }
         click_label(&mut app, &ctx, "README.md");
         assert_eq!(app.document.name(), "README.md");
+    }
+
+    #[test]
+    fn line_numbers_follow_source_lines_and_can_be_hidden() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        app.appearance = Appearance::Light;
+        // Line 2 wraps onto several rows; the trailing newline makes line 4.
+        app.document.text = format!("first\n{}\nthird\n", "word ".repeat(60));
+        app.refresh();
+        let secondary = Palette::new(false).secondary;
+        let numbers = |output: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if t.galley.text().parse::<usize>().is_ok()
+                            && t.galley.job.sections[0].format.color == secondary =>
+                    {
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let editor = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("first") => {
+                        Some((t.pos, t.galley.clone()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let shown = numbers(&output);
+        let labels: Vec<_> = shown.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(labels, ["1", "2", "3", "4"]);
+        let (pos, galley) = editor(&output);
+        assert!(galley.rows.len() > 5, "line 2 should wrap");
+        let starts = [0, 1, galley.rows.len() - 2, galley.rows.len() - 1];
+        for ((_, rect), row) in shown.iter().zip(starts) {
+            assert!(rect.right() < pos.x);
+            let y = pos.y + galley.rows[row].rect().center().y;
+            assert!((rect.center().y - y).abs() < 4.0);
+        }
+        // In a long document, numbers stay beside their lines after scrolling.
+        app.document.text = format!("first{}", "\nline".repeat(299));
+        app.refresh();
+        frame(&mut app, &ctx, vec![]);
+        let end = app.document.text.len();
+        app.document.pending_selection = Some(end..end);
+        for _ in 0..60 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let output = frame(&mut app, &ctx, vec![]);
+        let shown = numbers(&output);
+        let (pos, galley) = editor(&output);
+        assert_eq!(shown.last().unwrap().0, "300");
+        assert!(shown[0].0.parse::<usize>().unwrap() > 200);
+        for (text, rect) in &shown {
+            let row = text.parse::<usize>().unwrap() - 1;
+            assert!(rect.right() < pos.x);
+            let y = pos.y + galley.rows[row].rect().center().y;
+            assert!((rect.center().y - y).abs() < 4.0);
+        }
+        app.line_numbers = false;
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(numbers(&output).is_empty());
     }
 
     #[test]
@@ -2515,6 +2621,8 @@ mod tests {
         app.appearance = Appearance::Dark;
         app.sidebar_visible = false;
         app.wrap = false;
+        assert!(app.line_numbers);
+        app.line_numbers = false;
         app.columns = 98;
         app.font_size = 19.0;
         let mut storage = Storage::default();
@@ -2524,8 +2632,16 @@ mod tests {
         assert_eq!(restored.recent.paths, app.recent.paths);
         assert!(restored.appearance == Appearance::Dark);
         assert!(!restored.sidebar_visible && !restored.wrap);
+        assert!(!restored.line_numbers);
         assert_eq!(restored.columns, 98);
         assert_eq!(restored.font_size, 19.0);
+        // Settings saved before line numbers existed leave them on.
+        storage
+            .0
+            .insert("display-preferences".into(), "(wrap:false)".into());
+        let mut upgraded = App::new(None, 72, false, false);
+        upgraded.restore_recent(Some(&storage));
+        assert!(upgraded.line_numbers && !upgraded.wrap);
         assert!(native_options().persist_window);
         assert!(!eframe::App::persist_egui_memory(&app));
     }

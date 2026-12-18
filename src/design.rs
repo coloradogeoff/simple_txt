@@ -241,6 +241,50 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response
     response.on_hover_text(label)
 }
 
+fn line_number_font(font_size: f32) -> FontId {
+    FontId::monospace(font_size * 0.8)
+}
+
+/// Room for the document's largest line number, at least two digits wide.
+pub fn gutter_width(ui: &egui::Ui, lines: usize, font_size: f32) -> f32 {
+    let digit = ui.fonts_mut(|f| f.glyph_width(&line_number_font(font_size), '0'));
+    digit * lines.to_string().len().max(2) as f32 + 12.0
+}
+
+/// Numbers each source line beside its first row; wrapped rows get no number.
+/// The gutter stays at the left edge when the text scrolls sideways.
+pub fn line_numbers(
+    ui: &egui::Ui,
+    galley: &egui::Galley,
+    galley_pos: egui::Pos2,
+    width: f32,
+    font_size: f32,
+    palette: Palette,
+) {
+    let clip = ui.clip_rect();
+    let gutter = egui::Rect::from_min_size(clip.min, egui::vec2(width, clip.height()));
+    ui.painter().rect_filled(gutter, 0, palette.canvas);
+    let mut line = 1;
+    let mut starts_line = true;
+    for row in &galley.rows {
+        let rect = row.rect().translate(galley_pos.to_vec2());
+        if rect.top() > clip.bottom() {
+            break;
+        }
+        if starts_line && rect.bottom() >= clip.top() {
+            ui.painter().text(
+                egui::pos2(gutter.right() - 8.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                line,
+                line_number_font(font_size),
+                palette.secondary,
+            );
+        }
+        starts_line = row.ends_with_newline;
+        line += usize::from(row.ends_with_newline);
+    }
+}
+
 /// A full-width, left-aligned file row, independent of font glyph coverage.
 pub fn file_row(
     ui: &mut egui::Ui,
