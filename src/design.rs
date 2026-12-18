@@ -282,6 +282,22 @@ pub fn line_numbers(
     }
 }
 
+/// The draggable line between the Split panes.
+pub fn split_handle(ui: &mut egui::Ui, palette: Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(8.0, ui.available_height()),
+        egui::Sense::click_and_drag(),
+    );
+    let active = response.hovered() || response.dragged();
+    let stroke = if active {
+        Stroke::new(2.0_f32, palette.accent)
+    } else {
+        Stroke::new(1.0_f32, palette.line)
+    };
+    ui.painter().vline(rect.center().x, rect.y_range(), stroke);
+    response.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal)
+}
+
 /// A full-width, left-aligned file row, independent of font glyph coverage.
 pub fn file_row(
     ui: &mut egui::Ui,

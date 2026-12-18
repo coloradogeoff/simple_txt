@@ -90,6 +90,8 @@ impl RecentFiles {
 struct DisplayPreferences {
     check_spelling: bool,
     line_numbers: bool,
+    /// The editor's share of the width in Split.
+    split: f32,
     appearance: Appearance,
     sidebar_visible: bool,
     wrap: bool,
@@ -101,6 +103,7 @@ impl Default for DisplayPreferences {
         Self {
             check_spelling: true,
             line_numbers: true,
+            split: 0.5,
             appearance: Appearance::System,
             sidebar_visible: true,
             wrap: true,
@@ -119,6 +122,8 @@ struct App {
     rename: Option<RenameDialog>,
     check_spelling: bool,
     line_numbers: bool,
+    /// The editor's share of the width in Split.
+    split: f32,
     #[cfg(target_os = "macos")]
     spelling: finder::Spelling,
     document: Document,
@@ -178,6 +183,7 @@ impl App {
             force_preview: preview,
             check_spelling: true,
             line_numbers: true,
+            split: 0.5,
             appearance: Appearance::System,
             sidebar_visible: true,
             last_appearance: None,
@@ -215,6 +221,11 @@ impl App {
                 eframe::get_value(storage, "display-preferences").unwrap_or_default();
             self.check_spelling = prefs.check_spelling;
             self.line_numbers = prefs.line_numbers;
+            self.split = if prefs.split.is_finite() {
+                prefs.split.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
             self.appearance = prefs.appearance;
             self.sidebar_visible = prefs.sidebar_visible;
             self.wrap = prefs.wrap;
@@ -1410,8 +1421,12 @@ impl App {
                     ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(self.font_size), 'M'));
                 let available = ui.available_width();
                 let view = self.document.view;
+                // Both panes share this width, and neither can be dragged shut.
+                let shared = (available - 24.0).max(0.0);
+                let min_pane = (shared * 0.5).min(160.0);
+                let left = ui.max_rect().left();
                 let editor_width = if view == View::Split {
-                    (available - 24.0) * 0.5
+                    (shared * self.split).clamp(min_pane, shared - min_pane)
                 } else {
                     available
                 };
@@ -1606,11 +1621,21 @@ impl App {
                         );
                     }
                     if view == View::Split {
-                        ui.separator();
+                        let handle = design::split_handle(ui, palette);
+                        if handle.double_clicked() {
+                            self.split = 0.5;
+                        } else if handle.dragged()
+                            && shared > 0.0
+                            && let Some(pointer) = handle.interact_pointer_pos()
+                        {
+                            let width = pointer.x - left - 12.0;
+                            self.split = width.clamp(min_pane, shared - min_pane) / shared;
+                            ctx.request_repaint();
+                        }
                     }
                     if view != View::Editor {
                         let preview_width = if view == View::Split {
-                            (available - editor_width - 24.0).max(0.0)
+                            shared - editor_width
                         } else {
                             available
                         };
@@ -1784,6 +1809,7 @@ impl eframe::App for App {
             &DisplayPreferences {
                 check_spelling: self.check_spelling,
                 line_numbers: self.line_numbers,
+                split: self.split,
                 appearance: self.appearance,
                 sidebar_visible: self.sidebar_visible,
                 wrap: self.wrap,
@@ -2024,6 +2050,74 @@ mod tests {
         app.line_numbers = false;
         let output = frame(&mut app, &ctx, vec![]);
         assert!(numbers(&output).is_empty());
+    }
+
+    #[test]
+    fn split_divider_drags_within_limits_and_resets() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, true);
+        let panes = |app: &mut App| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let x = |label| label_position(&output, label).unwrap().x;
+            (x("DOCUMENT"), x("MARKDOWN PREVIEW"))
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Skip the sidebar's own resize line, at 224.
+        let divider = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points, .. }
+                        if points[0].x == points[1].x
+                            && points[0].x > 300.0
+                            && (points[1].y - points[0].y).abs() > 400.0 =>
+                    {
+                        Some(egui::pos2(points[0].x, 400.0))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let drag = |app: &mut App, dx: f32| {
+            let from = divider(&frame(app, &ctx, vec![]));
+            let to = from + Vec2::new(dx, 0.0);
+            frame(app, &ctx, vec![egui::Event::PointerMoved(from)]);
+            frame(app, &ctx, vec![button(from, true)]);
+            frame(app, &ctx, vec![egui::Event::PointerMoved(to)]);
+            frame(app, &ctx, vec![button(to, false)]);
+        };
+        let start = panes(&mut app);
+        drag(&mut app, 120.0);
+        let moved = panes(&mut app);
+        assert_eq!(moved.0, start.0);
+        assert!((moved.1 - start.1 - 120.0).abs() < 2.0);
+        // Dragging far past either edge leaves both panes usable.
+        drag(&mut app, 5000.0);
+        let right = divider(&frame(&mut app, &ctx, vec![])).x;
+        assert!((150.0..200.0).contains(&(1100.0 - right)));
+        drag(&mut app, -5000.0);
+        let narrow = panes(&mut app);
+        assert!(narrow.1 - narrow.0 > 150.0);
+        assert!(app.split > 0.0 && app.split < 0.5);
+        // Double-click returns to an even split. Let earlier clicks expire first.
+        for _ in 0..60 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let pos = divider(&frame(&mut app, &ctx, vec![]));
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![button(pos, true)]);
+            frame(&mut app, &ctx, vec![button(pos, false)]);
+        }
+        assert_eq!(app.split, 0.5);
+        assert!((panes(&mut app).1 - start.1).abs() < 1.0);
     }
 
     #[test]
@@ -2712,6 +2806,7 @@ mod tests {
         app.wrap = false;
         assert!(app.line_numbers);
         app.line_numbers = false;
+        app.split = 0.3;
         app.columns = 98;
         app.font_size = 19.0;
         let mut storage = Storage::default();
@@ -2722,6 +2817,7 @@ mod tests {
         assert!(restored.appearance == Appearance::Dark);
         assert!(!restored.sidebar_visible && !restored.wrap);
         assert!(!restored.line_numbers);
+        assert_eq!(restored.split, 0.3);
         assert_eq!(restored.columns, 98);
         assert_eq!(restored.font_size, 19.0);
         // Settings saved before line numbers existed leave them on.
@@ -2731,6 +2827,7 @@ mod tests {
         let mut upgraded = App::new(None, 72, false, false);
         upgraded.restore_recent(Some(&storage));
         assert!(upgraded.line_numbers && !upgraded.wrap);
+        assert_eq!(upgraded.split, 0.5);
         assert!(native_options().persist_window);
         assert!(!eframe::App::persist_egui_memory(&app));
     }

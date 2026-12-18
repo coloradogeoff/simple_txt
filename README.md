@@ -11,7 +11,7 @@ txt --wrap 90 draft.txt
 
 On macOS, open the installed **~/Applications/txt.app** and press **⌘,** for Settings. Under “Make txt the default editor for”, choose Plain text or Markdown, then approve any macOS prompt. Choose both separately to handle both types. Changing the plain text default may also affect other files macOS classifies as plain text. To switch back, select a file in Finder, press ⌘I, and use Open with → Change All.
 
-Finder sends files to the running app. Markdown files (.md and .markdown) start in Split view. Use the **Editor**, **Split** and **Preview** buttons, or press ⌘P to step through them, independently for each open document. Preview shows only the rendered Markdown and is for reading; Find, Replace and Go to Line return to Split because they work on the source text.
+Finder sends files to the running app. Markdown files (.md and .markdown) start in Split view. Use the **Editor**, **Split** and **Preview** buttons, or press ⌘P to step through them, independently for each open document. In Split, drag the divider to resize the panes, or double-click it for an even split; the position is remembered. Preview shows only the rendered Markdown and is for reading; Find, Replace and Go to Line return to Split because they work on the source text.
 
 On macOS, txt uses the system spell checker. Right-click a red dotted underline to choose a correction. Turn off **Check spelling while typing** in Settings (⌘,) to hide underlines. This checks the entire source, including code and Markdown. It does not automatically replace words or require Grammarly.
 
