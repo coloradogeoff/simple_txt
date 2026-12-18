@@ -4,10 +4,16 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
 pub type Cache = CommonMarkCache;
 
+/// The widest a line of prose gets, so it stays readable in a large window.
+pub fn reading_width(size: f32) -> f32 {
+    size * 42.0
+}
+
 pub fn render(ui: &mut egui::Ui, cache: &mut Cache, source: &str, size: f32) {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(20, 16))
         .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(reading_width(size)));
             // Keep typography local to the preview; editor zoom also scales the document.
             let style = ui.style_mut();
             style

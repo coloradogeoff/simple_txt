@@ -7,7 +7,10 @@ use eframe::egui::{
     self, Color32, FontId, Id, Key, KeyboardShortcut, Modifiers, RichText, TextEdit, Vec2,
     text::{CCursor, CCursorRange},
 };
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use txt::FileState;
 
 const EDITOR: &str = "document";
@@ -18,8 +21,24 @@ enum Action {
     Close,
     Quit,
 }
+/// Which panes a document shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    Editor,
+    Split,
+    Preview,
+}
+impl View {
+    fn next(self) -> Self {
+        match self {
+            Self::Editor => Self::Split,
+            Self::Split => Self::Preview,
+            Self::Preview => Self::Editor,
+        }
+    }
+}
 struct Document {
-    preview: bool,
+    view: View,
     id: u64,
     text: String,
     file: Option<FileState>,
@@ -34,7 +53,7 @@ impl Document {
     fn blank(id: u64, read_only: bool) -> Self {
         Self {
             id,
-            preview: false,
+            view: View::Editor,
             text: String::new(),
             file: None,
             dirty: false,
@@ -138,7 +157,7 @@ impl App {
             #[cfg(target_os = "macos")]
             spelling: Default::default(),
             document: Document {
-                preview,
+                view: if preview { View::Split } else { View::Editor },
                 ..Document::blank(1, read_only)
             },
             other_documents: vec![],
@@ -405,6 +424,61 @@ impl App {
             self.open_recent(path);
         }
     }
+    /// The current file's path: click to copy, right-click for more.
+    fn status_path(&mut self, ui: &mut egui::Ui) {
+        let Some(path) = self.document.file.as_ref().map(|f| f.path.clone()) else {
+            return;
+        };
+        let full = path.display().to_string();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let width = ui.available_width() - 12.0;
+        let Some(text) = elide_start(&display_path(&path, home.as_deref()), |text| {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+            galley.size().x <= width
+        }) else {
+            return;
+        };
+        let response = ui
+            .add(
+                egui::Label::new(RichText::new(text).color(ui.visuals().text_color()))
+                    .extend()
+                    .selectable(false)
+                    .sense(egui::Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{full}\nClick to copy"));
+        let mut copy = response.clicked();
+        response.context_menu(|ui| {
+            // The status bar's small, muted text style is not meant for menus.
+            ui.style_mut().override_text_style = None;
+            ui.visuals_mut().override_text_color = None;
+            if ui.button("Copy Path").clicked() {
+                copy = true;
+                ui.close();
+            }
+            #[cfg(target_os = "macos")]
+            if ui
+                .add_enabled(path.exists(), egui::Button::new("Reveal in Finder"))
+                .clicked()
+            {
+                let revealed = std::process::Command::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(&path)
+                    .status();
+                if !revealed.is_ok_and(|s| s.success()) {
+                    self.error = Some(format!("Could not reveal {full} in Finder."));
+                }
+                ui.close();
+            }
+        });
+        if copy {
+            ui.ctx().copy_text(full);
+            self.message = "Path copied".into();
+        }
+    }
     fn text_options(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(250.0);
         ui.label(RichText::new("Text & Appearance").strong());
@@ -451,7 +525,20 @@ impl App {
             });
         }
     }
+    fn set_view(&mut self, view: View) {
+        if self.document.view == View::Preview && view != View::Preview && !self.find_open {
+            self.focus = true;
+        }
+        self.document.view = view;
+    }
+    /// Brings the source text back before an action that works on it.
+    fn reveal_source(&mut self) {
+        if self.document.view == View::Preview {
+            self.document.view = View::Split;
+        }
+    }
     fn focus_find(&mut self, ctx: &egui::Context) {
+        self.reveal_source();
         self.find_open = true;
         self.focus = false;
         ctx.memory_mut(|m| m.request_focus(Id::new("find")));
@@ -528,13 +615,15 @@ impl App {
             Ok((file, text)) => {
                 let mut document = Document::blank(self.next_id, self.open_read_only);
                 self.next_id += 1;
-                document.preview = self.force_preview
-                    || path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
-                        });
+                let markdown = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                    });
+                if self.force_preview || markdown {
+                    document.view = View::Split;
+                }
                 document.text = text;
                 document.file = Some(file);
                 self.activate(document);
@@ -715,6 +804,7 @@ impl App {
             self.message = "No matches".into();
             return;
         }
+        self.reveal_source();
         let cursor = self.document.selection.end;
         self.match_index = if previous {
             self.matches
@@ -750,6 +840,7 @@ impl App {
         if self.document.read_only || self.query.is_empty() {
             return;
         }
+        self.reveal_source();
         if self.search_dirty {
             self.search();
         }
@@ -830,7 +921,7 @@ impl App {
             self.goto_open = true;
         }
         if consume(command, Key::P) {
-            self.document.preview = !self.document.preview;
+            self.set_view(self.document.view.next());
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
             self.help = !self.help;
@@ -939,7 +1030,11 @@ impl App {
                         _ => "⌘A",
                     };
                     if ui
-                        .add(egui::Button::new(name).shortcut_text(shortcut))
+                        .add_enabled(
+                            // These act on the source, which Preview hides.
+                            self.document.view != View::Preview,
+                            egui::Button::new(name).shortcut_text(shortcut),
+                        )
                         .clicked()
                     {
                         self.focus = true;
@@ -1010,7 +1105,19 @@ impl App {
             });
             ui.menu_button("View", |ui| {
                 ui.checkbox(&mut self.sidebar_visible, "Show Sidebar   ⌘⇧B");
-                ui.checkbox(&mut self.document.preview, "Split Preview   ⌘P");
+                ui.separator();
+                for (view, label) in [
+                    (View::Editor, "Editor"),
+                    (View::Split, "Split"),
+                    (View::Preview, "Preview"),
+                ] {
+                    if ui.radio(self.document.view == view, label).clicked() {
+                        self.set_view(view);
+                        ui.close();
+                    }
+                }
+                ui.weak("⌘P switches views");
+                ui.separator();
                 if ui
                     .add(egui::Button::new("Settings…").shortcut_text("⌘,"))
                     .clicked()
@@ -1037,19 +1144,19 @@ impl App {
                     .show(|ui| self.text_options(ui));
                 self.text_options_open = open;
                 ui.separator();
-                if ui
-                    .selectable_label(self.document.preview, "Split")
-                    .on_hover_text("Show Markdown beside the editor · ⌘P")
-                    .clicked()
-                {
-                    self.document.preview = true;
-                }
-                if ui
-                    .selectable_label(!self.document.preview, "Editor")
-                    .on_hover_text("Editor only · ⌘P toggles preview")
-                    .clicked()
-                {
-                    self.document.preview = false;
+                // Laid out right to left.
+                for (view, label, hint) in [
+                    (View::Preview, "Preview", "Rendered Markdown only · ⌘P"),
+                    (View::Split, "Split", "Markdown beside the editor · ⌘P"),
+                    (View::Editor, "Editor", "Editor only · ⌘P"),
+                ] {
+                    if ui
+                        .selectable_label(self.document.view == view, label)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        self.set_view(view);
+                    }
                 }
                 if design::icon_button(ui, Icon::Search, "Find in document · ⌘F").clicked() {
                     self.focus_find(ctx);
@@ -1057,6 +1164,25 @@ impl App {
             });
         });
     }
+}
+/// The path as text, with the home folder shortened to `~`.
+fn display_path(path: &Path, home: Option<&Path>) -> String {
+    match home
+        .filter(|h| !h.as_os_str().is_empty())
+        .and_then(|h| path.strip_prefix(h).ok())
+    {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
+/// Drops characters from the start until `fits`, so the filename stays visible.
+fn elide_start(text: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    if fits(text) {
+        return Some(text.to_owned());
+    }
+    let starts: Vec<_> = text.char_indices().map(|(i, _)| i).skip(1).collect();
+    let at = starts.partition_point(|&i| !fits(&format!("…{}", &text[i..])));
+    starts.get(at).map(|&i| format!("…{}", &text[i..]))
 }
 // Kept behind a small helper so native clipboard failures are harmless.
 fn arboard_clipboard() -> Result<arboard::Clipboard, arboard::Error> {
@@ -1220,6 +1346,7 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label("UTF-8");
+                        self.status_path(ui);
                     });
                 });
             });
@@ -1230,161 +1357,173 @@ impl App {
                 let char_width =
                     ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(self.font_size), 'M'));
                 let available = ui.available_width();
-                let editor_width = if self.document.preview {
+                let view = self.document.view;
+                let editor_width = if view == View::Split {
                     (available - 24.0) * 0.5
                 } else {
                     available
                 };
                 ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(editor_width, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(editor_width);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("DOCUMENT").small().color(palette.secondary),
-                                )
-                                .on_hover_text(
-                                    self.document.file.as_ref().map_or_else(
-                                        || "Unsaved document".into(),
-                                        |f| f.path.display().to_string(),
-                                    ),
-                                );
-                                if self.document.read_only {
-                                    ui.label(
-                                        RichText::new("Read Only").small().color(palette.secondary),
-                                    );
-                                }
-                            });
-                            if self.document.text.is_empty() && self.document.file.is_none() {
-                                ui.label(
-                                    RichText::new("Open a file with ⌘O, or drop files here.")
-                                        .small()
-                                        .color(palette.secondary),
-                                );
-                            }
-                            let target = (self.columns as f32 * char_width)
-                                .min((editor_width - 30.0).max(char_width));
-                            egui::ScrollArea::both()
-                                .id_salt(("editor-scroll", self.document.id))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    let editor_id = self.editor_id();
-                                    let highlighting = self.find_open
-                                        && !self.search_dirty
-                                        && !self.matches.is_empty();
-                                    if highlighting
-                                        && self.matches.get(self.match_index)
-                                            == Some(&self.document.selection)
-                                    {
-                                        ui.visuals_mut().selection.bg_fill = palette.selected_match;
-                                    }
-                                    let mut build = |buffer: &mut dyn egui::TextBuffer| {
-                                        let mut layout = design::find_layout(
-                                            &self.matches,
-                                            self.font_size,
-                                            palette,
-                                        );
-                                        let mut editor = TextEdit::multiline(buffer)
-                                            .id(editor_id)
-                                            .font(FontId::monospace(self.font_size))
-                                            .frame(false)
-                                            .hint_text("Start writing…")
-                                            .lock_focus(true)
-                                            .desired_width(if self.wrap {
-                                                target
-                                            } else {
-                                                f32::INFINITY
-                                            })
-                                            .desired_rows(30)
-                                            .cursor_at_end(false);
-                                        if highlighting {
-                                            editor = editor.layouter(&mut layout);
-                                        }
-                                        editor.show(ui)
-                                    };
-                                    let mut output = if self.document.read_only {
-                                        build(&mut self.document.text.as_str())
-                                    } else {
-                                        build(&mut self.document.text)
-                                    };
-                                    if self.focus {
-                                        output.response.request_focus();
-                                        self.focus = false;
-                                    }
-                                    if output.response.changed() {
-                                        self.changed();
-                                    }
-                                    #[cfg(target_os = "macos")]
-                                    if self.check_spelling
-                                        && let Some((range, choice)) = self.spelling.show(
-                                            ui,
-                                            &output,
-                                            &self.document.text,
-                                            self.document.read_only,
-                                        )
-                                    {
-                                        let end = range.start + choice.len();
-                                        self.document.text.replace_range(range, &choice);
-                                        self.document.pending_selection = Some(end..end);
-                                        self.focus = true;
-                                        self.changed();
-                                        ctx.request_repaint();
-                                        return;
-                                    }
-                                    if let Some(range) = self.document.pending_selection.take() {
-                                        let start = self.document.text
-                                            [..range.start.min(self.document.text.len())]
-                                            .chars()
-                                            .count();
-                                        let end = self.document.text
-                                            [..range.end.min(self.document.text.len())]
-                                            .chars()
-                                            .count();
-                                        output.state.cursor.set_char_range(Some(
-                                            CCursorRange::two(
-                                                CCursor::new(start),
-                                                CCursor::new(end),
-                                            ),
-                                        ));
-                                        output.state.store(ctx, self.editor_id());
-                                        self.document.selection = range;
-                                        let cursor = CCursor::new(end);
-                                        let rect = output
-                                            .galley
-                                            .pos_from_cursor(cursor)
-                                            .translate(output.galley_pos.to_vec2());
-                                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                                        ctx.request_repaint();
-                                    } else if let Some(range) = output.cursor_range {
-                                        let [a, b] = range.sorted_cursors();
-                                        let byte = |n| {
-                                            self.document
-                                                .text
-                                                .char_indices()
-                                                .nth(n)
-                                                .map_or(self.document.text.len(), |(i, _)| i)
-                                        };
-                                        self.document.selection = byte(a.index)..byte(b.index);
-                                    }
-                                });
-                        },
-                    );
-                    if self.document.preview {
-                        ui.separator();
+                    if view != View::Preview {
                         ui.allocate_ui_with_layout(
-                            Vec2::new(
-                                (available - editor_width - 24.0).max(0.0),
-                                ui.available_height(),
-                            ),
+                            Vec2::new(editor_width, ui.available_height()),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                ui.set_width((available - editor_width - 24.0).max(0.0));
+                                ui.set_width(editor_width);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("DOCUMENT").small().color(palette.secondary),
+                                    )
+                                    .on_hover_text(
+                                        self.document.file.as_ref().map_or_else(
+                                            || "Unsaved document".into(),
+                                            |f| f.path.display().to_string(),
+                                        ),
+                                    );
+                                    if self.document.read_only {
+                                        ui.label(
+                                            RichText::new("Read Only")
+                                                .small()
+                                                .color(palette.secondary),
+                                        );
+                                    }
+                                });
+                                if self.document.text.is_empty() && self.document.file.is_none() {
+                                    ui.label(
+                                        RichText::new("Open a file with ⌘O, or drop files here.")
+                                            .small()
+                                            .color(palette.secondary),
+                                    );
+                                }
+                                let target = (self.columns as f32 * char_width)
+                                    .min((editor_width - 30.0).max(char_width));
+                                egui::ScrollArea::both()
+                                    .id_salt(("editor-scroll", self.document.id))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let editor_id = self.editor_id();
+                                        let highlighting = self.find_open
+                                            && !self.search_dirty
+                                            && !self.matches.is_empty();
+                                        if highlighting
+                                            && self.matches.get(self.match_index)
+                                                == Some(&self.document.selection)
+                                        {
+                                            ui.visuals_mut().selection.bg_fill =
+                                                palette.selected_match;
+                                        }
+                                        let mut build = |buffer: &mut dyn egui::TextBuffer| {
+                                            let mut layout = design::find_layout(
+                                                &self.matches,
+                                                self.font_size,
+                                                palette,
+                                            );
+                                            let mut editor = TextEdit::multiline(buffer)
+                                                .id(editor_id)
+                                                .font(FontId::monospace(self.font_size))
+                                                .frame(false)
+                                                .hint_text("Start writing…")
+                                                .lock_focus(true)
+                                                .desired_width(if self.wrap {
+                                                    target
+                                                } else {
+                                                    f32::INFINITY
+                                                })
+                                                .desired_rows(30)
+                                                .cursor_at_end(false);
+                                            if highlighting {
+                                                editor = editor.layouter(&mut layout);
+                                            }
+                                            editor.show(ui)
+                                        };
+                                        let mut output = if self.document.read_only {
+                                            build(&mut self.document.text.as_str())
+                                        } else {
+                                            build(&mut self.document.text)
+                                        };
+                                        if self.focus {
+                                            output.response.request_focus();
+                                            self.focus = false;
+                                        }
+                                        if output.response.changed() {
+                                            self.changed();
+                                        }
+                                        #[cfg(target_os = "macos")]
+                                        if self.check_spelling
+                                            && let Some((range, choice)) = self.spelling.show(
+                                                ui,
+                                                &output,
+                                                &self.document.text,
+                                                self.document.read_only,
+                                            )
+                                        {
+                                            let end = range.start + choice.len();
+                                            self.document.text.replace_range(range, &choice);
+                                            self.document.pending_selection = Some(end..end);
+                                            self.focus = true;
+                                            self.changed();
+                                            ctx.request_repaint();
+                                            return;
+                                        }
+                                        if let Some(range) = self.document.pending_selection.take()
+                                        {
+                                            let start = self.document.text
+                                                [..range.start.min(self.document.text.len())]
+                                                .chars()
+                                                .count();
+                                            let end = self.document.text
+                                                [..range.end.min(self.document.text.len())]
+                                                .chars()
+                                                .count();
+                                            output.state.cursor.set_char_range(Some(
+                                                CCursorRange::two(
+                                                    CCursor::new(start),
+                                                    CCursor::new(end),
+                                                ),
+                                            ));
+                                            output.state.store(ctx, self.editor_id());
+                                            self.document.selection = range;
+                                            let cursor = CCursor::new(end);
+                                            let rect = output
+                                                .galley
+                                                .pos_from_cursor(cursor)
+                                                .translate(output.galley_pos.to_vec2());
+                                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                            ctx.request_repaint();
+                                        } else if let Some(range) = output.cursor_range {
+                                            let [a, b] = range.sorted_cursors();
+                                            let byte = |n| {
+                                                self.document
+                                                    .text
+                                                    .char_indices()
+                                                    .nth(n)
+                                                    .map_or(self.document.text.len(), |(i, _)| i)
+                                            };
+                                            self.document.selection = byte(a.index)..byte(b.index);
+                                        }
+                                    });
+                            },
+                        );
+                    }
+                    if view == View::Split {
+                        ui.separator();
+                    }
+                    if view != View::Editor {
+                        let preview_width = if view == View::Split {
+                            (available - editor_width - 24.0).max(0.0)
+                        } else {
+                            available
+                        };
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(preview_width, ui.available_height()),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(preview_width);
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("MARKDOWN PREVIEW").small().weak());
                                 });
-                                egui::ScrollArea::vertical()
+                                // Tables can be wider than the pane.
+                                egui::ScrollArea::both()
                                     .id_salt(("preview-scroll", self.document.id))
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -1421,6 +1560,7 @@ impl App {
                                 .map_or(self.document.text.len(), |(i, _)| i + 1)
                         };
                         self.document.pending_selection = Some(at..at);
+                        self.reveal_source();
                         self.goto_open = false;
                         self.focus = true;
                     }
@@ -1455,7 +1595,7 @@ impl App {
         if self.help {
             egui::Window::new("txt · Keyboard shortcuts").open(&mut self.help).show(ctx,|ui| {
                 ui.label("Use ⌘ on macOS, Ctrl on other platforms."); ui.separator();
-                for (key,action) in [("⌘N / ⌘O","New / Open"),("⌘S / ⇧⌘S","Save / Save as"),("⌘Z / ⇧⌘Z","Undo / Redo"),("⌘X / ⌘C / ⌘V","Cut / Copy / Paste"),("⌘A","Select all"),("⌘F","Find and replace"),("⌘G / ⇧⌘G","Next / Previous match"),("⌘L","Go to line"),("⌘P","Toggle Markdown preview"),("⌘⇧B","Show / hide sidebar"),("Ctrl+Tab / ⇧Ctrl+Tab","Next / previous document"),("⌘,","Settings"),("⌘+ / ⌘−","Font size"),("⌘W / ⌘Q","Close file / Quit"),("Esc","Close search / dialog"),("F1","Help")] { ui.horizontal(|ui| {ui.monospace(key);ui.label(action);}); }
+                for (key,action) in [("⌘N / ⌘O","New / Open"),("⌘S / ⇧⌘S","Save / Save as"),("⌘Z / ⇧⌘Z","Undo / Redo"),("⌘X / ⌘C / ⌘V","Cut / Copy / Paste"),("⌘A","Select all"),("⌘F","Find and replace"),("⌘G / ⇧⌘G","Next / Previous match"),("⌘L","Go to line"),("⌘P","Switch Editor / Split / Preview"),("⌘⇧B","Show / hide sidebar"),("Ctrl+Tab / ⇧Ctrl+Tab","Next / previous document"),("⌘,","Settings"),("⌘+ / ⌘−","Font size"),("⌘W / ⌘Q","Close file / Quit"),("Esc","Close search / dialog"),("F1","Help")] { ui.horizontal(|ui| {ui.monospace(key);ui.label(action);}); }
                 ui.separator(); ui.label("Drag files into the window to open them. Soft wrapping changes display only; saved lines stay intact.");
             });
         }
@@ -1661,7 +1801,7 @@ mod tests {
         fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text().trim() == label => {
-                    Some(text.pos + text.galley.size() * 0.5)
+                    Some(text.pos + text.galley.rect.center().to_vec2())
                 }
                 egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
                 _ => None,
@@ -1752,6 +1892,60 @@ mod tests {
         assert!(app.rename.is_none());
         std::fs::remove_file(new).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn display_path_shortens_home_and_keeps_filename() {
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(
+            display_path(Path::new("/Users/me/a/b.txt"), home),
+            "~/a/b.txt"
+        );
+        assert_eq!(
+            display_path(Path::new("/Users/meg/b.txt"), home),
+            "/Users/meg/b.txt"
+        );
+        assert_eq!(display_path(Path::new("/tmp/b.txt"), None), "/tmp/b.txt");
+        let fit = |n| move |s: &str| s.chars().count() <= n;
+        assert_eq!(elide_start("~/é/b.txt", fit(9)).unwrap(), "~/é/b.txt");
+        assert_eq!(elide_start("~/café/b.txt", fit(8)).unwrap(), "…é/b.txt");
+        assert_eq!(elide_start("~/b.txt", fit(0)), None);
+    }
+
+    #[test]
+    fn status_bar_path_copies_full_path() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        app.load(PathBuf::from("/txt-missing/notes.txt"));
+        let label = "/txt-missing/notes.txt";
+        click_label_with(&mut app, &ctx, label, egui::PointerButton::Secondary);
+        click_label(&mut app, &ctx, "Copy Path");
+        assert_eq!(app.message, "Path copied");
+        app.message.clear();
+        for _ in 0..15 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let pos = label_position(&frame(&mut app, &ctx, vec![]), label).unwrap();
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), event(true)],
+        );
+        let output = frame(&mut app, &ctx, vec![event(false)]);
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == label))
+        );
+        assert_eq!(app.message, "Path copied");
     }
 
     #[test]
@@ -1968,17 +2162,83 @@ mod tests {
     fn preview_follows_document() {
         let mut app = App::new(None, 72, false, false);
         app.load("example.MD".into());
-        assert!(app.document.preview);
+        assert_eq!(app.document.view, View::Split);
         let id = app.document.id;
         app.load("example.txt".into());
-        assert!(!app.document.preview);
+        assert_eq!(app.document.view, View::Editor);
         app.switch_document(id);
-        assert!(app.document.preview);
-        app.document.preview = false;
+        assert_eq!(app.document.view, View::Split);
+        app.document.view = View::Editor;
         app.load("other.markdown".into());
-        assert!(app.document.preview);
+        assert_eq!(app.document.view, View::Split);
         app.switch_document(id);
-        assert!(!app.document.preview);
+        assert_eq!(app.document.view, View::Editor);
+    }
+    #[test]
+    fn preview_only_hides_source_until_it_is_needed() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, true);
+        let long = "word ".repeat(200);
+        let cell = "x".repeat(300);
+        app.document.text =
+            format!("# Title\n\n{long}\n\n| A | B |\n|---|---|\n| {cell} | end |\n\n{long}\n");
+        app.refresh();
+        let source = app.document.text.clone();
+        click_label(&mut app, &ctx, "Preview");
+        assert_eq!(app.document.view, View::Preview);
+        frame(&mut app, &ctx, vec![]);
+        // Typing and undo must not reach the hidden source.
+        let output = frame(&mut app, &ctx, vec![egui::Event::Text("typed".into())]);
+        assert_eq!(app.document.text, source);
+        assert!(label_position(&output, "DOCUMENT").is_none());
+        assert!(label_position(&output, "MARKDOWN PREVIEW").is_some());
+        assert!(label_position(&output, "Title").is_some());
+        let widths: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("word word") => {
+                    Some(t.galley.size().x)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(widths[0] <= markdown::reading_width(app.font_size));
+        // Find needs the source, so it returns to Split with the match selected.
+        app.query = "Title".into();
+        app.search_dirty = true;
+        app.find_next(false);
+        assert_eq!(app.document.view, View::Split);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(&app.document.text[app.document.selection.clone()], "Title");
+        let press = || egui::Event::Key {
+            key: Key::P,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let command_p = |app: &mut App| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers: Modifiers::COMMAND,
+                    events: vec![press()],
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+            app.document.view
+        };
+        assert_eq!(command_p(&mut app), View::Preview);
+        assert_eq!(command_p(&mut app), View::Editor);
+        assert_eq!(command_p(&mut app), View::Split);
+        // Returning from Preview restores typing.
+        app.set_view(View::Preview);
+        frame(&mut app, &ctx, vec![]);
+        app.set_view(View::Editor);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("Typed".into())]);
+        assert!(app.document.text.contains("Typed"));
     }
     #[test]
     fn files_reopen_without_duplicates_and_save_independently() {
@@ -2076,10 +2336,10 @@ mod tests {
         app.replace(false, &ctx);
         frame(&mut app, &ctx, vec![]);
         assert!(app.document.text.contains("Hello Rust"));
-        app.document.preview = false;
+        app.document.view = View::Editor;
         app.columns = 20;
         frame(&mut app, &ctx, vec![]);
-        app.document.preview = true;
+        app.document.view = View::Split;
         app.wrap = false;
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.document.lines, 3);

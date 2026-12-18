@@ -11,7 +11,7 @@ txt --wrap 90 draft.txt
 
 On macOS, open the installed **~/Applications/txt.app** and press **⌘,** for Settings. Under “Make txt the default editor for”, choose Plain text or Markdown, then approve any macOS prompt. Choose both separately to handle both types. Changing the plain text default may also affect other files macOS classifies as plain text. To switch back, select a file in Finder, press ⌘I, and use Open with → Change All.
 
-Finder sends files to the running app. Markdown files (.md and .markdown) start in Split view. Press ⌘P to switch views independently for each open document.
+Finder sends files to the running app. Markdown files (.md and .markdown) start in Split view. Use the **Editor**, **Split** and **Preview** buttons, or press ⌘P to step through them, independently for each open document. Preview shows only the rendered Markdown and is for reading; Find, Replace and Go to Line return to Split because they work on the source text.
 
 On macOS, txt uses the system spell checker. Right-click a red dotted underline to choose a correction. Turn off **Check spelling while typing** in Settings (⌘,) to hide underlines. This checks the entire source, including code and Markdown. It does not automatically replace words or require Grammarly.
 
@@ -44,8 +44,9 @@ A nonexistent filename opens an empty document and is created when you save. Pat
 - Window position and size are restored on the next launch using eframe’s native window persistence; saved placement is adjusted to available monitors.
 - Standard selection, word navigation, clipboard, undo and redo through egui's text editor.
 - Find highlights all matches in amber while the search bar is open. Previous and Next select a match in deeper amber. Replace one match or all matches.
+- The status bar shows the current file’s full path, with your home folder as `~`. Long paths are shortened from the start so the filename stays visible. Hover for the complete path, click to copy it, or right-click for **Copy Path** and, on macOS, **Reveal in Finder**.
 - Go to line, line/column and word counts, modified-file marker.
-- A compact toolbar provides Find, Editor/Split view, and a Settings popover. Advanced controls stay out of the writing area. Find shows replacement controls on demand.
+- A compact toolbar provides Find, Editor/Split/Preview views, and a Settings popover. Advanced controls stay out of the writing area. Find shows replacement controls on demand.
 - System, Light, and Dark appearances with separate surface colors; macOS system UI fonts and Menlo for editing (with portable font fallbacks). The editor is a continuous canvas without an inset black box.
 - Font-size control, optional soft wrapping, horizontal scrolling when wrapping is off, and a visible drop target when dragging files over the window.
 - Side-by-side CommonMark preview with distinct heading sizes, nested lists, task lists, quotations, tables, footnotes, strikethrough, inline emphasis/code, and clickable links with destination tooltips. Fenced code has syntax highlighting and a copy button. Preview text scales with editor zoom and follows the light/dark theme.
@@ -69,7 +70,7 @@ Use Command on macOS and Ctrl on other platforms.
 | Cmd+F | Find and replace |
 | Cmd+G / Cmd+Shift+G | Next / previous match |
 | Cmd+L | Go to line |
-| Cmd+P | Toggle split preview |
+| Cmd+P | Switch Editor / Split / Preview |
 | Cmd+Shift+B | Show/hide sidebar |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous file |
 | Cmd+Comma | Settings |
