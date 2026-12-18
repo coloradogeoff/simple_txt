@@ -47,6 +47,7 @@ A nonexistent filename opens an empty document and is created when you save. Pat
 - The status bar shows the current file’s full path, with your home folder as `~`. Long paths are shortened from the start so the filename stays visible. Hover for the complete path, click to copy it, or right-click for **Copy Path** and, on macOS, **Reveal in Finder**.
 - **Help → Markdown Cheatsheet** opens a floating window showing common Markdown beside how it renders. Click an example to copy it, then paste it into your document.
 - Line numbers beside the source, on by default. Wrapped lines are numbered once. Turn off **Show line numbers** in Settings (⌘,) to hide them.
+- Web addresses (http and https) in the source are underlined. ⌘-click one to open it in your default browser; a plain click still places the cursor.
 - Go to line, line/column and word counts, modified-file marker.
 - A compact toolbar provides Find, Editor/Split/Preview views, and a Settings popover. Advanced controls stay out of the writing area. Find shows replacement controls on demand.
 - System, Light, and Dark appearances with separate surface colors; macOS system UI fonts and Menlo for editing (with portable font fallbacks). The editor is a continuous canvas without an inset black box.

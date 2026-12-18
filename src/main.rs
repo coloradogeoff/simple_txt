@@ -1,6 +1,7 @@
 mod design;
 #[cfg(target_os = "macos")]
 mod finder;
+mod links;
 mod markdown;
 use design::{Appearance, Icon, Palette};
 use eframe::egui::{
@@ -145,6 +146,7 @@ struct App {
     find_open: bool,
     query: String,
     replacement: String,
+    links: Vec<links::Link>,
     matches: Vec<std::ops::Range<usize>>,
     match_index: usize,
     search_dirty: bool,
@@ -192,6 +194,7 @@ impl App {
             find_open: false,
             query: String::new(),
             replacement: String::new(),
+            links: vec![],
             matches: vec![],
             match_index: 0,
             search_dirty: false,
@@ -688,6 +691,7 @@ impl App {
         self.spelling.reset();
         self.document.words = self.document.text.split_whitespace().count();
         self.document.lines = self.document.text.bytes().filter(|b| *b == b'\n').count() + 1;
+        self.links = links::find(&self.document.text);
         self.search_dirty = true;
     }
     fn changed(&mut self) {
@@ -1536,6 +1540,12 @@ impl App {
                                                 if output.response.changed() {
                                                     self.changed();
                                                 }
+                                                links::show(
+                                                    ui,
+                                                    &output,
+                                                    &self.links,
+                                                    palette.accent,
+                                                );
                                                 #[cfg(target_os = "macos")]
                                                 let correction = if self.check_spelling {
                                                     self.spelling.show(
@@ -2050,6 +2060,75 @@ mod tests {
         app.line_numbers = false;
         let output = frame(&mut app, &ctx, vec![]);
         assert!(numbers(&output).is_empty());
+    }
+
+    #[test]
+    fn command_click_opens_links_and_plain_click_only_moves_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        app.document.text = "The cart:\nhttps://example.com/short/08 and more".into();
+        app.refresh();
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let (origin, galley) = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("The cart") => {
+                    Some((t.pos, t.galley.clone()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let at = |index| {
+            origin
+                + galley
+                    .pos_from_cursor(CCursor::new(index))
+                    .center()
+                    .to_vec2()
+        };
+        // Clicks at a character and returns the address opened, if any.
+        let click = |app: &mut App, index, modifiers| {
+            let pos = at(index);
+            let mut opened = None;
+            for pressed in [true, false] {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(1100.0, 800.0),
+                        )),
+                        modifiers,
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| app.draw(ctx),
+                );
+                for command in output.platform_output.commands {
+                    if let egui::OutputCommand::OpenUrl(open) = command {
+                        assert!(opened.replace(open.url).is_none());
+                    }
+                }
+            }
+            opened
+        };
+        assert_eq!(click(&mut app, 20, Modifiers::NONE), None);
+        assert_eq!(app.document.selection, 20..20);
+        assert_eq!(
+            click(&mut app, 20, Modifiers::COMMAND).as_deref(),
+            Some("https://example.com/short/08")
+        );
+        // Ordinary text next to the link does nothing.
+        assert_eq!(click(&mut app, 42, Modifiers::COMMAND), None);
+        assert_eq!(click(&mut app, 3, Modifiers::COMMAND), None);
     }
 
     #[test]
