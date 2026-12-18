@@ -1323,6 +1323,28 @@ impl App {
         });
     }
 }
+/// Source code, configuration and data tables, where names are not prose.
+#[cfg(target_os = "macos")]
+const NOT_PROSE: &str = " asm awk bash bat c cc cfg cjs clj cmake conf cpp cs css csv cxx dart \
+    diff ex exs f f03 f90 f95 fish for fs go gradle groovy h hh hpp hs htm html ini ipynb java jl \
+    js json jsonl jsx kt less lock lua m mjs mk ml mm nim patch php pl plist pm pro ps1 py pyi \
+    pyw r rb rs sass scala scss sh sql svelte svg swift tcl tex toml ts tsv tsx v vb vim vue xml \
+    yaml yml zig zsh ";
+
+/// Whether a document is prose, going by its name and any `#!` first line.
+#[cfg(target_os = "macos")]
+fn is_prose(path: Option<&Path>, text: &str) -> bool {
+    let code = path.is_some_and(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        matches!(&*name, "Makefile" | "Dockerfile" | "CMakeLists.txt")
+            || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                NOT_PROSE
+                    .split_whitespace()
+                    .any(|known| e.eq_ignore_ascii_case(known))
+            })
+    });
+    !code && !text.starts_with("#!")
+}
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -1650,7 +1672,13 @@ impl App {
                                                     palette.accent,
                                                 );
                                                 #[cfg(target_os = "macos")]
-                                                let correction = if self.check_spelling {
+                                                let file = self.document.file.as_ref();
+                                                #[cfg(target_os = "macos")]
+                                                let correction = if self.check_spelling
+                                                    && is_prose(
+                                                        file.map(|f| f.path.as_path()),
+                                                        &self.document.text,
+                                                    ) {
                                                     self.spelling.show(
                                                         ui,
                                                         &output,
@@ -2466,6 +2494,39 @@ mod tests {
                 "Missing: {text}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spelling_marks_show_in_prose_but_not_in_code() {
+        for (name, text, marked) in [
+            ("notes.txt", "wrod", true),
+            ("notes.md", "wrod", true),
+            ("README", "wrod", true),
+            ("server.log", "wrod", true),
+            ("job.PY", "wrod", false),
+            ("table.csv", "wrod", false),
+            ("Makefile", "wrod", false),
+            ("run", "#!/bin/sh\nwrod", false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(None, 72, false, false);
+            app.load(PathBuf::from("/txt-missing").join(name));
+            app.document.view = View::Editor;
+            app.document.text = text.into();
+            // Supply the result directly, after the pause that precedes a check.
+            std::thread::sleep(std::time::Duration::from_millis(360));
+            frame(&mut app, &ctx, vec![]);
+            let start = text.find("wrod").unwrap();
+            app.spelling.mark_for_test(start..start + 4);
+            let output = frame(&mut app, &ctx, vec![]);
+            let dots = output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Circle(c)
+                    if c.fill == Color32::from_rgb(240, 65, 65))
+            });
+            assert_eq!(dots, marked, "{name}");
+        }
+        assert!(is_prose(None, "An untitled document"));
     }
 
     #[test]

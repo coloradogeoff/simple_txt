@@ -143,6 +143,11 @@ impl Spelling {
             .collect();
     }
 
+    #[cfg(test)]
+    pub fn mark_for_test(&mut self, mark: Range<usize>) {
+        self.marks = vec![mark];
+    }
+
     /// Drops marks that touch any of these sorted character ranges.
     pub fn skip(&mut self, ranges: &[Range<usize>]) {
         self.marks.retain(|mark| {
