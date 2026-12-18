@@ -367,6 +367,23 @@ fn paint_label(ui: &egui::Ui, text: RichText, left: egui::Pos2, width: f32, colo
     size.x
 }
 
+/// The arrow that shows or hides a section, lined up with the arrows below it.
+pub fn disclosure(ui: &mut egui::Ui, open: bool, palette: Palette) -> egui::Response {
+    let label = if open { "Hide folder" } else { "Show folder" };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 28.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, ui.is_enabled(), label)
+    });
+    let color = if response.hovered() {
+        palette.text
+    } else {
+        palette.secondary
+    };
+    let center = egui::pos2(rect.left() + 9.0, rect.center().y);
+    paint_arrow(ui.painter(), center, open, color);
+    response.on_hover_text(label)
+}
+
 /// The folder view's title, which opens a menu.
 pub fn folder_title(ui: &mut egui::Ui, name: &str, width: f32, palette: Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
@@ -376,16 +393,16 @@ pub fn folder_title(ui: &mut egui::Ui, name: &str, width: f32, palette: Palette)
         ui.painter().rect_filled(rect, 5, palette.hover);
     }
     let icon = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::pos2(rect.left() + 9.0, rect.center().y),
         egui::vec2(16.0, 16.0),
     );
     paint_icon(ui.painter(), icon, Icon::Folder, palette.secondary);
-    let left = egui::pos2(rect.left() + 32.0, rect.center().y);
+    let left = egui::pos2(rect.left() + 23.0, rect.center().y);
     let used = paint_label(
         ui,
         RichText::new(name).strong(),
         left,
-        rect.width() - 52.0,
+        rect.width() - 43.0,
         palette.text,
     );
     paint_arrow(

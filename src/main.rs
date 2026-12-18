@@ -447,7 +447,10 @@ impl App {
                             }
                         });
                     });
-                    let open_height = if self.browser.active {
+                    let open_height = if self.browser.active && self.browser.collapsed {
+                        // Leave room for the folder view's title.
+                        (ui.available_height() - 48.0).max(0.0)
+                    } else if self.browser.active {
                         ui.available_height() * 0.4
                     } else {
                         f32::INFINITY
@@ -2787,6 +2790,36 @@ mod tests {
         // One click on a file only selects it.
         click_label(&mut app, &ctx, "top.txt");
         assert!(app.document.file.is_none());
+        wait(&mut app, "top.txt", true);
+        // The arrow beside the title hides the files, and shows them again.
+        let toggle = |app: &mut App| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let title = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "outer" => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let pos = egui::pos2(title.left() - 30.0, title.center().y);
+            let event = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(app, &ctx, vec![egui::Event::PointerMoved(pos), event(true)]);
+            frame(app, &ctx, vec![event(false)]);
+        };
+        toggle(&mut app);
+        assert!(app.browser.collapsed);
+        wait(&mut app, "top.txt", false);
+        toggle(&mut app);
+        assert!(!app.browser.collapsed);
         wait(&mut app, "top.txt", true);
         // One click expands a folder, and another closes it.
         click_label(&mut app, &ctx, "inner");

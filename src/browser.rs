@@ -50,11 +50,14 @@ struct Listing {
 pub struct Saved {
     root: Option<PathBuf>,
     expanded: Vec<PathBuf>,
+    collapsed: bool,
 }
 
 pub struct Browser {
     /// Off until the app starts for real, so tests do not read the home folder.
     pub active: bool,
+    /// Whether only the title shows.
+    pub collapsed: bool,
     root: Option<PathBuf>,
     expanded: BTreeSet<PathBuf>,
     selected: Option<PathBuf>,
@@ -68,6 +71,7 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             active: false,
+            collapsed: false,
             root: None,
             expanded: BTreeSet::new(),
             selected: None,
@@ -82,6 +86,7 @@ impl Default for Browser {
 impl Browser {
     pub fn restore(&mut self, saved: Saved) {
         self.root = saved.root;
+        self.collapsed = saved.collapsed;
         self.expanded = saved.expanded.into_iter().collect();
     }
 
@@ -89,6 +94,7 @@ impl Browser {
         let inside = |path: &&PathBuf| self.root.as_ref().is_some_and(|r| path.starts_with(r));
         Saved {
             root: self.root.clone(),
+            collapsed: self.collapsed,
             expanded: self
                 .expanded
                 .iter()
@@ -202,6 +208,9 @@ impl Browser {
             })
             .clone();
         self.header(ui, palette, &root, home.as_deref());
+        if self.collapsed {
+            return None;
+        }
         // The header may have moved to another folder.
         let root = self.root.clone().unwrap_or(root);
         let mut rows = Vec::new();
@@ -288,6 +297,11 @@ impl Browser {
         let mut choose = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            if design::disclosure(ui, !self.collapsed, palette).clicked() {
+                self.collapsed = !self.collapsed;
+                self.refresh();
+                ui.ctx().request_repaint();
+            }
             let width = ui.available_width() - 28.0;
             let response = design::folder_title(ui, &folder_name(root), width, palette);
             egui::Popup::menu(&response).show(|ui| {
@@ -324,12 +338,14 @@ impl Browser {
         });
         if up {
             self.go_up();
+            self.collapsed = false;
         }
         if choose {
             target = rfd::FileDialog::new().set_directory(root).pick_folder();
         }
         if let Some(folder) = target {
             self.go_to(folder);
+            self.collapsed = false;
         }
     }
 }
@@ -416,8 +432,10 @@ mod tests {
         let mut browser = Browser::default();
         browser.go_to("/a/b".into());
         browser.expanded = ["/a/b/c", "/elsewhere"].map(PathBuf::from).into();
+        browser.collapsed = true;
         let mut restored = Browser::default();
         restored.restore(browser.saved());
+        assert!(restored.collapsed);
         assert_eq!(restored.root, Some("/a/b".into()));
         assert_eq!(restored.expanded, ["/a/b/c"].map(PathBuf::from).into());
         // Going up shows the folder just left, still expanded.
