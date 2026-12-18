@@ -2366,6 +2366,7 @@ dependencies = [
  "cc",
  "eframe",
  "egui_commonmark",
+ "pulldown-cmark",
  "rfd",
  "rustix 1.1.6",
  "serde",

@@ -13,7 +13,7 @@ On macOS, open the installed **~/Applications/txt.app** and press **⌘,** for S
 
 Finder sends files to the running app. Markdown files (.md and .markdown) start in Split view. Use the **Editor**, **Split** and **Preview** buttons, or press ⌘P to step through them, independently for each open document. In Split, drag the divider to resize the panes, or double-click it for an even split; the position is remembered. Preview shows only the rendered Markdown and is for reading; Find, Replace and Go to Line return to Split because they work on the source text.
 
-On macOS, txt uses the system spell checker. Right-click a red dotted underline to choose a correction. Turn off **Check spelling while typing** in Settings (⌘,) to hide underlines. This checks the entire source, including code and Markdown. It does not automatically replace words or require Grammarly.
+On macOS, txt uses the system spell checker. Right-click a red dotted underline to choose a correction. Turn off **Check spelling while typing** in Settings (⌘,) to hide underlines. Choose **Learn Spelling** in the same menu to accept a word from then on; this adds it to your macOS dictionary, which other apps share. Web addresses are skipped everywhere, and code spans and code blocks are skipped in Markdown files. It does not automatically replace words or require Grammarly.
 
 Soft wrap is on by default at **72 monospace columns**. Open **Settings** in the toolbar (⌘,) to adjust it from 20 to 240, change text size, or choose an appearance. Wrapping changes the display only, without adding newlines. In a narrow window or split preview, the editor wraps to the pane width when it is smaller than the chosen number of columns. “Reset text settings” restores 72 columns and the default text size.
 

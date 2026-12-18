@@ -51,6 +51,7 @@ pub fn events(ctx: &Context) -> Vec<Event> {
 
 unsafe extern "C" {
     fn txt_check(bytes: *const u8, length: usize, revision: u64);
+    fn txt_learn(bytes: *const u8, length: usize);
     fn txt_guesses(
         bytes: *const u8,
         length: usize,
@@ -142,6 +143,14 @@ impl Spelling {
             .collect();
     }
 
+    /// Drops marks that touch any of these sorted character ranges.
+    pub fn skip(&mut self, ranges: &[Range<usize>]) {
+        self.marks.retain(|mark| {
+            let next = ranges.partition_point(|r| r.end <= mark.start);
+            ranges.get(next).is_none_or(|r| r.start >= mark.end)
+        });
+    }
+
     pub fn show(
         &mut self,
         ui: &egui::Ui,
@@ -207,19 +216,37 @@ impl Spelling {
             }
         }
         let mut result = None;
+        let mut learned = false;
         if !read_only && let Some((range, choices)) = &self.menu {
             output.response.context_menu(|ui| {
-                if let Some(choice) = suggestion_menu(ui, choices) {
-                    result = Some((range.clone(), choice));
-                    ui.close();
+                match suggestion_menu(ui, choices) {
+                    Some(Choice::Replace(word)) => result = Some((range.clone(), word)),
+                    Some(Choice::Learn) => {
+                        let word = &text[range.clone()];
+                        unsafe { txt_learn(word.as_ptr(), word.len()) }
+                        learned = true;
+                    }
+                    None => return,
                 }
+                ui.close();
             });
+        }
+        if learned {
+            // Check again, so every copy of the word loses its mark.
+            self.reset();
+            ui.ctx().request_repaint();
         }
         result
     }
 }
 
-fn suggestion_menu(ui: &mut egui::Ui, choices: &[String]) -> Option<String> {
+#[derive(Debug, PartialEq)]
+enum Choice {
+    Replace(String),
+    Learn,
+}
+
+fn suggestion_menu(ui: &mut egui::Ui, choices: &[String]) -> Option<Choice> {
     // Context menus can inherit a very narrow width from the preceding popup.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     let font = egui::TextStyle::Button.resolve(ui.style());
@@ -249,10 +276,18 @@ fn suggestion_menu(ui: &mut egui::Ui, choices: &[String]) -> Option<String> {
             )
             .clicked()
         {
-            return Some(choice.clone());
+            return Some(Choice::Replace(choice.clone()));
         }
     }
-    None
+    ui.separator();
+    ui.add(
+        egui::Button::new("Learn Spelling")
+            .min_size(egui::vec2(width.ceil(), 24.0))
+            .wrap_mode(egui::TextWrapMode::Extend),
+    )
+    .on_hover_text("Adds this word to your Mac's dictionary, for all apps")
+    .clicked()
+    .then_some(Choice::Learn)
 }
 
 #[cfg(test)]
@@ -303,6 +338,60 @@ mod tests {
         }
         assert_eq!(rows.len(), words.len());
         assert!(rows.windows(2).all(|y| y[1] - y[0] >= 23.0));
+    }
+
+    // Checks the menu only: learning for real would edit the user's dictionary.
+    #[test]
+    fn menu_offers_learn_spelling_even_without_suggestions() {
+        for words in [vec![], vec!["grammar".to_owned()]] {
+            let ctx = egui::Context::default();
+            let run = |events| {
+                let mut choice = None;
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        choice = choice.take().or(suggestion_menu(ui, &words));
+                    });
+                });
+                (output, choice)
+            };
+            run(vec![]);
+            let (output, choice) = run(vec![]);
+            assert_eq!(choice, None);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Learn Spelling" => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(vec![egui::Event::PointerMoved(pos), button(true)]);
+            assert_eq!(run(vec![button(false)]).1, Some(Choice::Learn));
+        }
+    }
+
+    #[test]
+    fn skipped_ranges_drop_only_the_marks_they_touch() {
+        let mut spelling = Spelling {
+            marks: vec![0..4, 6..9, 10..12, 20..25],
+            ..Default::default()
+        };
+        spelling.skip(&[4..6, 8..11, 25..30]);
+        assert_eq!(spelling.marks, [0..4, 20..25]);
+        spelling.skip(&[]);
+        assert_eq!(spelling.marks, [0..4, 20..25]);
     }
 
     #[test]

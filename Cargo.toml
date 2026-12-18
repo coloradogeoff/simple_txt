@@ -10,6 +10,8 @@ eframe = { version = "0.33.3", default-features = false, features = ["default_fo
 rfd = "0.17"
 arboard = "3.7"
 egui_commonmark = { version = "0.22", default-features = false, features = ["better_syntax_highlighting"] }
+# The parser behind egui_commonmark, used to find code the spell checker skips.
+pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
 [profile.release]

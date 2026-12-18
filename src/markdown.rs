@@ -66,6 +66,53 @@ pub fn cheatsheet(ui: &mut egui::Ui, cache: &mut Cache) -> Option<(&'static str,
     clicked
 }
 
+/// Character ranges of inline code and code blocks, in order.
+#[cfg(target_os = "macos")]
+pub fn code_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS;
+    let (mut counted, mut chars) = (0, 0);
+    Parser::new_ext(source, options)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))))
+        .map(|(_, bytes)| {
+            chars += source[counted..bytes.start].chars().count();
+            let start = chars;
+            chars += source[bytes.clone()].chars().count();
+            counted = bytes.end;
+            start..chars
+        })
+        .collect()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_ranges_cover_inline_code_and_blocks() {
+        let source = "é `inlne` wrod\n\n```rust\nlet fooo = 1;\n```\n\n| A |\n| --- |\n| `celll` |\n\n    indnted\n\nendd\n";
+        let text: Vec<char> = source.chars().collect();
+        let found: Vec<String> = code_ranges(source)
+            .into_iter()
+            .map(|r| text[r].iter().collect::<String>().trim().to_owned())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "`inlne`",
+                "```rust\nlet fooo = 1;\n```",
+                "`celll`",
+                "indnted"
+            ]
+        );
+        assert!(code_ranges("no code here").is_empty());
+    }
+}
+
 pub fn render(ui: &mut egui::Ui, cache: &mut Cache, source: &str, size: f32) {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(20, 16))

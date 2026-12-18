@@ -662,13 +662,7 @@ impl App {
             Ok((file, text)) => {
                 let mut document = Document::blank(self.next_id, self.open_read_only);
                 self.next_id += 1;
-                let markdown = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
-                    });
-                if self.force_preview || markdown {
+                if self.force_preview || is_markdown(&path) {
                     document.view = View::Split;
                 }
                 document.text = text;
@@ -693,6 +687,18 @@ impl App {
         self.document.lines = self.document.text.bytes().filter(|b| *b == b'\n').count() + 1;
         self.links = links::find(&self.document.text);
         self.search_dirty = true;
+    }
+    /// Marks misspellings, except in web addresses and in Markdown code.
+    #[cfg(target_os = "macos")]
+    fn receive_spelling(&mut self, revision: u64, pairs: Vec<[usize; 2]>) {
+        self.spelling.receive(&self.document.text, revision, pairs);
+        let links: Vec<_> = self.links.iter().map(|l| l.chars.clone()).collect();
+        self.spelling.skip(&links);
+        let file = self.document.file.as_ref();
+        if file.is_some_and(|f| is_markdown(&f.path)) {
+            self.spelling
+                .skip(&markdown::code_ranges(&self.document.text));
+        }
     }
     fn changed(&mut self) {
         self.document.dirty = self
@@ -1231,6 +1237,11 @@ impl App {
             });
         });
     }
+}
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 /// The path as text, with the home folder shortened to `~`.
 fn display_path(path: &Path, home: Option<&Path>) -> String {
@@ -1836,9 +1847,7 @@ impl eframe::App for App {
         if self.actions_enabled() && !self.closing {
             for event in finder::events(ctx) {
                 match event {
-                    finder::Event::Spelling(rev, pairs) => {
-                        self.spelling.receive(&self.document.text, rev, pairs)
-                    }
+                    finder::Event::Spelling(rev, pairs) => self.receive_spelling(rev, pairs),
                     finder::Event::Open(path) => {
                         self.open_recent(path);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

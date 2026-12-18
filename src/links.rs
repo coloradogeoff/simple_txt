@@ -5,7 +5,7 @@ use std::ops::Range;
 #[derive(Debug, PartialEq)]
 pub struct Link {
     /// Character offsets, as used by egui's text layout.
-    chars: Range<usize>,
+    pub chars: Range<usize>,
     url: String,
 }
 

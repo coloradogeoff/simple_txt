@@ -72,3 +72,9 @@ void txt_guesses(const char *bytes, NSUInteger length, void *context,
         inString:word language:nil inSpellDocumentWithTag:0];
     for (NSString *choice in choices) append(context, choice.UTF8String);
 }
+
+// Adds a word to the user's macOS dictionary, which other apps share.
+void txt_learn(const char *bytes, NSUInteger length) {
+    NSString *word = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    if (word.length) [NSSpellChecker.sharedSpellChecker learnWord:word];
+}
