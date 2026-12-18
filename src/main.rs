@@ -1454,131 +1454,154 @@ impl App {
                                 };
                                 let target = (self.columns as f32 * char_width)
                                     .min((editor_width - gutter - 30.0).max(char_width));
-                                egui::ScrollArea::both()
-                                    .id_salt(("editor-scroll", self.document.id))
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        let editor_id = self.editor_id();
-                                        let highlighting = self.find_open
-                                            && !self.search_dirty
-                                            && !self.matches.is_empty();
-                                        if highlighting
-                                            && self.matches.get(self.match_index)
-                                                == Some(&self.document.selection)
-                                        {
-                                            ui.visuals_mut().selection.bg_fill =
-                                                palette.selected_match;
-                                        }
-                                        let mut build = |buffer: &mut dyn egui::TextBuffer| {
-                                            let mut layout = design::find_layout(
-                                                &self.matches,
-                                                self.font_size,
-                                                palette,
-                                            );
-                                            let mut editor = TextEdit::multiline(buffer)
-                                                .id(editor_id)
-                                                .font(FontId::monospace(self.font_size))
-                                                .frame(false)
-                                                .hint_text("Start writing…")
-                                                .lock_focus(true)
-                                                .desired_width(if self.wrap {
-                                                    target
+                                let mut text_area = ui.available_rect_before_wrap();
+                                let gutter_painter =
+                                    ui.painter_at(text_area.with_max_x(text_area.left() + gutter));
+                                text_area.min.x += gutter;
+                                ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(text_area),
+                                    |ui| {
+                                        egui::ScrollArea::both()
+                                            .id_salt(("editor-scroll", self.document.id))
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                let editor_id = self.editor_id();
+                                                let highlighting = self.find_open
+                                                    && !self.search_dirty
+                                                    && !self.matches.is_empty();
+                                                if highlighting
+                                                    && self.matches.get(self.match_index)
+                                                        == Some(&self.document.selection)
+                                                {
+                                                    ui.visuals_mut().selection.bg_fill =
+                                                        palette.selected_match;
+                                                }
+                                                let mut build =
+                                                    |buffer: &mut dyn egui::TextBuffer| {
+                                                        let mut layout = design::editor_layout(
+                                                            if highlighting {
+                                                                &self.matches
+                                                            } else {
+                                                                &[]
+                                                            },
+                                                            self.wrap,
+                                                            self.font_size,
+                                                            palette,
+                                                        );
+                                                        let mut editor =
+                                                            TextEdit::multiline(buffer)
+                                                                .id(editor_id)
+                                                                .font(FontId::monospace(
+                                                                    self.font_size,
+                                                                ))
+                                                                .frame(false)
+                                                                .hint_text("Start writing…")
+                                                                .lock_focus(true)
+                                                                .desired_width(if self.wrap {
+                                                                    target
+                                                                } else {
+                                                                    f32::INFINITY
+                                                                })
+                                                                .desired_rows(30)
+                                                                .cursor_at_end(false);
+                                                        if highlighting || !self.wrap {
+                                                            editor = editor.layouter(&mut layout);
+                                                        }
+                                                        editor.show(ui)
+                                                    };
+                                                let mut output = if self.document.read_only {
+                                                    build(&mut self.document.text.as_str())
                                                 } else {
-                                                    f32::INFINITY
-                                                })
-                                                .desired_rows(30)
-                                                .cursor_at_end(false);
-                                            if highlighting {
-                                                editor = editor.layouter(&mut layout);
-                                            }
-                                            ui.horizontal_top(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 0.0;
-                                                ui.add_space(gutter);
-                                                editor.show(ui)
-                                            })
-                                            .inner
-                                        };
-                                        let mut output = if self.document.read_only {
-                                            build(&mut self.document.text.as_str())
-                                        } else {
-                                            build(&mut self.document.text)
-                                        };
-                                        if self.focus {
-                                            output.response.request_focus();
-                                            self.focus = false;
-                                        }
-                                        if output.response.changed() {
-                                            self.changed();
-                                        }
-                                        #[cfg(target_os = "macos")]
-                                        let correction = if self.check_spelling {
-                                            self.spelling.show(
-                                                ui,
-                                                &output,
-                                                &self.document.text,
-                                                self.document.read_only,
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        // Painted last, over text scrolled beneath the gutter.
-                                        if self.line_numbers {
-                                            design::line_numbers(
-                                                ui,
-                                                &output.galley,
-                                                output.galley_pos,
-                                                gutter,
-                                                self.font_size,
-                                                palette,
-                                            );
-                                        }
-                                        #[cfg(target_os = "macos")]
-                                        if let Some((range, choice)) = correction {
-                                            let end = range.start + choice.len();
-                                            self.document.text.replace_range(range, &choice);
-                                            self.document.pending_selection = Some(end..end);
-                                            self.focus = true;
-                                            self.changed();
-                                            ctx.request_repaint();
-                                            return;
-                                        }
-                                        if let Some(range) = self.document.pending_selection.take()
-                                        {
-                                            let start = self.document.text
-                                                [..range.start.min(self.document.text.len())]
-                                                .chars()
-                                                .count();
-                                            let end = self.document.text
-                                                [..range.end.min(self.document.text.len())]
-                                                .chars()
-                                                .count();
-                                            output.state.cursor.set_char_range(Some(
-                                                CCursorRange::two(
-                                                    CCursor::new(start),
-                                                    CCursor::new(end),
-                                                ),
-                                            ));
-                                            output.state.store(ctx, self.editor_id());
-                                            self.document.selection = range;
-                                            let cursor = CCursor::new(end);
-                                            let rect = output
-                                                .galley
-                                                .pos_from_cursor(cursor)
-                                                .translate(output.galley_pos.to_vec2());
-                                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                                            ctx.request_repaint();
-                                        } else if let Some(range) = output.cursor_range {
-                                            let [a, b] = range.sorted_cursors();
-                                            let byte = |n| {
-                                                self.document
-                                                    .text
-                                                    .char_indices()
-                                                    .nth(n)
-                                                    .map_or(self.document.text.len(), |(i, _)| i)
-                                            };
-                                            self.document.selection = byte(a.index)..byte(b.index);
-                                        }
-                                    });
+                                                    build(&mut self.document.text)
+                                                };
+                                                if self.focus {
+                                                    output.response.request_focus();
+                                                    self.focus = false;
+                                                }
+                                                if output.response.changed() {
+                                                    self.changed();
+                                                }
+                                                #[cfg(target_os = "macos")]
+                                                let correction = if self.check_spelling {
+                                                    self.spelling.show(
+                                                        ui,
+                                                        &output,
+                                                        &self.document.text,
+                                                        self.document.read_only,
+                                                    )
+                                                } else {
+                                                    None
+                                                };
+                                                if self.line_numbers {
+                                                    design::line_numbers(
+                                                        &gutter_painter,
+                                                        &output.galley,
+                                                        output.galley_pos,
+                                                        self.font_size,
+                                                        palette,
+                                                    );
+                                                }
+                                                #[cfg(target_os = "macos")]
+                                                if let Some((range, choice)) = correction {
+                                                    let end = range.start + choice.len();
+                                                    self.document
+                                                        .text
+                                                        .replace_range(range, &choice);
+                                                    self.document.pending_selection =
+                                                        Some(end..end);
+                                                    self.focus = true;
+                                                    self.changed();
+                                                    ctx.request_repaint();
+                                                    return;
+                                                }
+                                                if let Some(range) =
+                                                    self.document.pending_selection.take()
+                                                {
+                                                    let start = self.document.text[..range
+                                                        .start
+                                                        .min(self.document.text.len())]
+                                                        .chars()
+                                                        .count();
+                                                    let end = self.document.text
+                                                        [..range.end.min(self.document.text.len())]
+                                                        .chars()
+                                                        .count();
+                                                    output.state.cursor.set_char_range(Some(
+                                                        CCursorRange::two(
+                                                            CCursor::new(start),
+                                                            CCursor::new(end),
+                                                        ),
+                                                    ));
+                                                    output.state.store(ctx, self.editor_id());
+                                                    self.document.selection = range;
+                                                    let cursor = CCursor::new(end);
+                                                    let rect = output
+                                                        .galley
+                                                        .pos_from_cursor(cursor)
+                                                        .translate(output.galley_pos.to_vec2());
+                                                    ui.scroll_to_rect(
+                                                        rect,
+                                                        Some(egui::Align::Center),
+                                                    );
+                                                    ctx.request_repaint();
+                                                } else if let Some(range) = output.cursor_range {
+                                                    let [a, b] = range.sorted_cursors();
+                                                    let byte = |n| {
+                                                        self.document
+                                                            .text
+                                                            .char_indices()
+                                                            .nth(n)
+                                                            .map_or(
+                                                                self.document.text.len(),
+                                                                |(i, _)| i,
+                                                            )
+                                                    };
+                                                    self.document.selection =
+                                                        byte(a.index)..byte(b.index);
+                                                }
+                                            });
+                                    },
+                                );
                             },
                         );
                     }
@@ -2001,6 +2024,72 @@ mod tests {
         app.line_numbers = false;
         let output = frame(&mut app, &ctx, vec![]);
         assert!(numbers(&output).is_empty());
+    }
+
+    #[test]
+    fn soft_wrap_off_keeps_lines_whole_and_scrolls_sideways() {
+        for (view, find, line_numbers) in [
+            (View::Editor, false, true),
+            (View::Split, true, true),
+            (View::Editor, false, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(None, 72, false, false);
+            app.document.view = view;
+            app.line_numbers = line_numbers;
+            app.document.text = format!("first{}\nsecond", " word".repeat(400));
+            app.find_open = find;
+            app.query = "word".into();
+            app.refresh();
+            // Position, clip and layout of the editor's text.
+            let editor = |output: &egui::FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.text().ends_with("second")
+                                && t.galley.job.sections[0].format.font_id
+                                    == FontId::monospace(16.0) =>
+                        {
+                            Some((t.pos, s.clip_rect, t.galley.clone()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let go_to = |app: &mut App, at: usize| {
+                app.document.pending_selection = Some(at..at);
+                for _ in 0..60 {
+                    frame(app, &ctx, vec![]);
+                }
+                editor(&frame(app, &ctx, vec![]))
+            };
+            let wrapped = go_to(&mut app, 0);
+            assert!(wrapped.2.rows.len() > 2);
+            app.wrap = false;
+            let (start, clip, galley) = go_to(&mut app, 0);
+            assert_eq!(galley.rows.len(), 2);
+            assert!(start.x >= clip.left());
+            // The end of the long line scrolls into view, inside the text pane.
+            let end = app.document.text.find('\n').unwrap();
+            let (scrolled, clip, galley) = go_to(&mut app, end);
+            assert!(scrolled.x < start.x - 1000.0);
+            let caret = scrolled.x + galley.rows[0].size.x;
+            assert!(clip.left() < caret && caret <= clip.right());
+            // Line numbers have their own space, so text never runs under them.
+            let (back, clip, _) = go_to(&mut app, 0);
+            assert!((back.x - start.x).abs() < 1.0 && back.x >= clip.left());
+            // An empty document still accepts typing.
+            app.find_open = false;
+            app.document.text.clear();
+            app.refresh();
+            app.document.pending_selection = Some(0..0);
+            app.focus = true;
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![egui::Event::Text("typed".into())]);
+            assert_eq!(app.document.text, "typed");
+        }
     }
 
     #[test]

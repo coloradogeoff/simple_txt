@@ -252,27 +252,24 @@ pub fn gutter_width(ui: &egui::Ui, lines: usize, font_size: f32) -> f32 {
 }
 
 /// Numbers each source line beside its first row; wrapped rows get no number.
-/// The gutter stays at the left edge when the text scrolls sideways.
+/// `painter` is clipped to the gutter, which sits outside the scrolling text.
 pub fn line_numbers(
-    ui: &egui::Ui,
+    painter: &egui::Painter,
     galley: &egui::Galley,
     galley_pos: egui::Pos2,
-    width: f32,
     font_size: f32,
     palette: Palette,
 ) {
-    let clip = ui.clip_rect();
-    let gutter = egui::Rect::from_min_size(clip.min, egui::vec2(width, clip.height()));
-    ui.painter().rect_filled(gutter, 0, palette.canvas);
+    let gutter = painter.clip_rect();
     let mut line = 1;
     let mut starts_line = true;
     for row in &galley.rows {
         let rect = row.rect().translate(galley_pos.to_vec2());
-        if rect.top() > clip.bottom() {
+        if rect.top() > gutter.bottom() {
             break;
         }
-        if starts_line && rect.bottom() >= clip.top() {
-            ui.painter().text(
+        if starts_line && rect.bottom() >= gutter.top() {
+            painter.text(
                 egui::pos2(gutter.right() - 8.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 line,
@@ -367,8 +364,11 @@ pub fn file_row(
     (response.on_hover_text(path), close)
 }
 
-pub fn find_layout(
+/// Lays out the editor text, highlighting `matches`. Without `wrap`, lines keep
+/// their full length; egui would otherwise wrap them to the visible width.
+pub fn editor_layout(
     matches: &[std::ops::Range<usize>],
+    wrap: bool,
     font_size: f32,
     palette: Palette,
 ) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley> {
@@ -380,9 +380,9 @@ pub fn find_layout(
             text.as_str().to_owned(),
             FontId::monospace(font_size),
             palette.text,
-            width,
+            if wrap { width } else { f32::INFINITY },
         );
-        if let Some(matches) = ranges.take() {
+        if let Some(matches) = ranges.take().filter(|m| !m.is_empty()) {
             highlight_matches(&mut job, matches, palette.find_match);
         }
         ui.fonts_mut(|fonts| fonts.layout_job(job))
