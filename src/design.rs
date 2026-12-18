@@ -158,6 +158,8 @@ pub enum Icon {
     Sidebar,
     Search,
     File,
+    Folder,
+    Up,
     Plus,
     Close,
 }
@@ -199,6 +201,32 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             for y in [-2.0, 2.0, 5.0] {
                 painter.line_segment(
                     [center + egui::vec2(-2.5, y), center + egui::vec2(2.5, y)],
+                    stroke,
+                );
+            }
+        }
+        Icon::Folder => {
+            let at = |x, y| rect.left_top() + egui::vec2(x, y);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    at(1.0, 2.5),
+                    at(5.5, 2.5),
+                    at(7.0, 4.5),
+                    at(14.0, 4.5),
+                    at(14.0, 12.5),
+                    at(1.0, 12.5),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Up => {
+            painter.line_segment(
+                [center + egui::vec2(0.0, 5.0), center - egui::vec2(0.0, 5.0)],
+                stroke,
+            );
+            for x in [-4.0, 4.0] {
+                painter.line_segment(
+                    [center - egui::vec2(0.0, 5.0), center + egui::vec2(x, -1.0)],
                     stroke,
                 );
             }
@@ -296,6 +324,143 @@ pub fn split_handle(ui: &mut egui::Ui, palette: Palette) -> egui::Response {
     };
     ui.painter().vline(rect.center().x, rect.y_range(), stroke);
     response.on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal)
+}
+
+/// A small disclosure arrow, pointing down when open.
+fn paint_arrow(painter: &egui::Painter, center: egui::Pos2, open: bool, color: Color32) {
+    let points = if open {
+        [(-3.5, -2.0), (3.5, -2.0), (0.0, 2.5)]
+    } else {
+        [(-2.0, -3.5), (2.5, 0.0), (-2.0, 3.5)]
+    };
+    painter.add(egui::Shape::convex_polygon(
+        points.map(|(x, y)| center + egui::vec2(x, y)).to_vec(),
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_label(ui: &egui::Ui, text: RichText, left: egui::Pos2, width: f32, color: Color32) -> f32 {
+    let galley = egui::WidgetText::from(text.size(13.0)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width.max(1.0),
+        FontId::proportional(13.0),
+    );
+    let size = galley.size();
+    ui.painter().galley_with_override_text_color(
+        left - egui::vec2(0.0, size.y * 0.5),
+        galley,
+        color,
+    );
+    size.x
+}
+
+/// The folder view's title, which opens a menu.
+pub fn folder_title(ui: &mut egui::Ui, name: &str, width: f32, palette: Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 5, palette.hover);
+    }
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    paint_icon(ui.painter(), icon, Icon::Folder, palette.secondary);
+    let left = egui::pos2(rect.left() + 32.0, rect.center().y);
+    let used = paint_label(
+        ui,
+        RichText::new(name).strong(),
+        left,
+        rect.width() - 52.0,
+        palette.text,
+    );
+    paint_arrow(
+        ui.painter(),
+        left + egui::vec2(used + 10.0, 0.0),
+        true,
+        palette.secondary,
+    );
+    response
+}
+
+/// A row in the folder view. `folder` is whether a folder is expanded.
+#[allow(clippy::too_many_arguments)]
+pub fn tree_row(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    name: &str,
+    depth: usize,
+    height: f32,
+    folder: Option<bool>,
+    selected: bool,
+    usable: bool,
+    palette: Palette,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let response = ui.interact(rect, id, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, ui.is_enabled(), name)
+    });
+    if selected {
+        ui.painter().rect_filled(rect, 5, palette.selection);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 5, palette.hover);
+    }
+    let fade = |color: Color32| {
+        if usable {
+            color
+        } else {
+            color.gamma_multiply(0.5)
+        }
+    };
+    let left = rect.left() + depth as f32 * 14.0;
+    let y = rect.center().y;
+    if let Some(open) = folder {
+        paint_arrow(
+            ui.painter(),
+            egui::pos2(left + 9.0, y),
+            open,
+            palette.secondary,
+        );
+    }
+    let icon = egui::Rect::from_center_size(egui::pos2(left + 25.0, y), egui::vec2(16.0, 16.0));
+    let kind = if folder.is_some() {
+        Icon::Folder
+    } else {
+        Icon::File
+    };
+    paint_icon(ui.painter(), icon, kind, fade(palette.secondary));
+    let left = egui::pos2(left + 39.0, y);
+    paint_label(
+        ui,
+        RichText::new(name),
+        left,
+        rect.right() - left.x - 6.0,
+        fade(palette.text),
+    );
+    response
+}
+
+/// A message in place of a folder's contents.
+pub fn tree_note(ui: &mut egui::Ui, text: &str, depth: usize, height: f32, palette: Palette) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let left = egui::pos2(rect.left() + depth as f32 * 14.0 + 17.0, rect.center().y);
+    paint_label(
+        ui,
+        RichText::new(text),
+        left,
+        rect.right() - left.x - 6.0,
+        palette.secondary,
+    );
 }
 
 /// A full-width, left-aligned file row, independent of font glyph coverage.

@@ -1,3 +1,4 @@
+mod browser;
 mod design;
 #[cfg(target_os = "macos")]
 mod finder;
@@ -132,6 +133,7 @@ struct App {
     next_id: u64,
     open_read_only: bool,
     recent: RecentFiles,
+    browser: browser::Browser,
     closing: bool,
     quit_discarded: std::collections::HashSet<u64>,
     wrap: bool,
@@ -177,6 +179,7 @@ impl App {
             next_id: 2,
             open_read_only: read_only,
             recent: RecentFiles::default(),
+            browser: Default::default(),
             closing: false,
             quit_discarded: Default::default(),
             wrap: true,
@@ -265,6 +268,7 @@ impl App {
         self.recent.record(file.path.clone());
         self.title_dirty = true;
         self.message = "Renamed".into();
+        self.browser.refresh();
         Ok(())
     }
 
@@ -288,6 +292,7 @@ impl App {
                 document.file = Some(copy);
                 self.activate(document);
                 self.message = "Duplicated".into();
+                self.browser.refresh();
             }
             Err(e) => self.error = Some(format!("Could not duplicate the file: {e}")),
         }
@@ -350,6 +355,7 @@ impl App {
         let mut close = None;
         let mut rename = None;
         let mut duplicate = None;
+        let mut browse = None;
         let mut recent_path = None;
         let mut forget = None;
         let mut clear_recent = false;
@@ -357,7 +363,7 @@ impl App {
         egui::SidePanel::left("files-sidebar")
             .default_width(224.0)
             .min_width(172.0)
-            .max_width(320.0)
+            .max_width(480.0)
             .show_separator_line(false)
             .resizable(true)
             .frame(
@@ -367,69 +373,88 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("files-list")
-                        .show(ui, |ui| {
-                            if !self.recent.paths.is_empty() {
-                                egui::CollapsingHeader::new(
-                                    RichText::new("RECENT FILES")
-                                        .small()
-                                        .color(palette.secondary),
-                                )
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    for path in &self.recent.paths {
-                                        let name = path
-                                            .file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy();
-                                        ui.push_id(path, |ui| {
-                                            let (response, removed) = design::file_row(
-                                                ui,
-                                                &name,
-                                                &path.display().to_string(),
-                                                false,
-                                                false,
-                                                Some("Remove from Recent Files"),
-                                                palette,
-                                            );
-                                            let mut remove = removed;
-                                            response.context_menu(|ui| {
-                                                if ui.button("Remove from Recent Files").clicked() {
-                                                    remove = true;
-                                                    ui.close();
-                                                }
-                                                if ui.button("Clear Recent Files").clicked() {
-                                                    clear_recent = true;
-                                                    ui.close();
-                                                }
-                                            });
-                                            if remove {
-                                                forget = Some(path.clone());
-                                            } else if response.clicked() {
-                                                recent_path = Some(path.clone());
+                    let recent_height = ui.available_height() * 0.35;
+                    if !self.recent.paths.is_empty() {
+                        egui::TopBottomPanel::bottom("recent-files")
+                            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                                top: 6,
+                                ..Default::default()
+                            }))
+                            .resizable(false)
+                            .show_inside(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("recent-list")
+                                    .max_height(recent_height)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        egui::CollapsingHeader::new(
+                                            RichText::new("RECENT FILES")
+                                                .small()
+                                                .color(palette.secondary),
+                                        )
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            for path in &self.recent.paths {
+                                                let name = path
+                                                    .file_name()
+                                                    .unwrap_or(path.as_os_str())
+                                                    .to_string_lossy();
+                                                ui.push_id(path, |ui| {
+                                                    let (response, removed) = design::file_row(
+                                                        ui,
+                                                        &name,
+                                                        &path.display().to_string(),
+                                                        false,
+                                                        false,
+                                                        Some("Remove from Recent Files"),
+                                                        palette,
+                                                    );
+                                                    let mut remove = removed;
+                                                    response.context_menu(|ui| {
+                                                        if ui
+                                                            .button("Remove from Recent Files")
+                                                            .clicked()
+                                                        {
+                                                            remove = true;
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Clear Recent Files").clicked()
+                                                        {
+                                                            clear_recent = true;
+                                                            ui.close();
+                                                        }
+                                                    });
+                                                    if remove {
+                                                        forget = Some(path.clone());
+                                                    } else if response.clicked() {
+                                                        recent_path = Some(path.clone());
+                                                    }
+                                                });
                                             }
                                         });
-                                    }
-                                });
-                                ui.add_space(10.0);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("OPEN FILES").small().color(palette.secondary),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if design::icon_button(ui, Icon::Plus, "New document · ⌘N")
-                                            .clicked()
-                                        {
-                                            self.request(Action::New, ctx);
-                                        }
-                                    },
-                                );
+                                    });
                             });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("OPEN FILES").small().color(palette.secondary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if design::icon_button(ui, Icon::Plus, "New document · ⌘N").clicked()
+                            {
+                                self.request(Action::New, ctx);
+                            }
+                        });
+                    });
+                    let open_height = if self.browser.active {
+                        ui.available_height() * 0.4
+                    } else {
+                        f32::INFINITY
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("files-list")
+                        .max_height(open_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                             let mut documents: Vec<_> = std::iter::once(&self.document)
                                 .chain(&self.other_documents)
                                 .collect();
@@ -472,6 +497,11 @@ impl App {
                                 });
                             }
                         });
+                    if self.browser.active {
+                        ui.separator();
+                        let file = self.document.file.as_ref().map(|f| f.path.as_path());
+                        browse = self.browser.show(ui, palette, file);
+                    }
                 });
             });
         if let Some(id) = selected {
@@ -485,6 +515,20 @@ impl App {
                 select_stem: true,
                 error: None,
             });
+        }
+        match browse {
+            Some(browser::Action::Open(path)) if path.is_file() => self.load(path),
+            Some(browser::Action::Open(path)) => {
+                self.error = Some(format!("File is no longer available: {}", path.display()));
+                self.browser.refresh();
+            }
+            Some(browser::Action::CopyPath(path)) => {
+                ctx.copy_text(path.display().to_string());
+                self.message = "Path copied".into();
+            }
+            #[cfg(target_os = "macos")]
+            Some(browser::Action::Reveal(path)) => self.reveal(&path),
+            None => {}
         }
         if let Some(id) = duplicate {
             self.switch_document(id);
@@ -544,19 +588,23 @@ impl App {
                 .add_enabled(path.exists(), egui::Button::new("Reveal in Finder"))
                 .clicked()
             {
-                let revealed = std::process::Command::new("/usr/bin/open")
-                    .arg("-R")
-                    .arg(&path)
-                    .status();
-                if !revealed.is_ok_and(|s| s.success()) {
-                    self.error = Some(format!("Could not reveal {full} in Finder."));
-                }
+                self.reveal(&path);
                 ui.close();
             }
         });
         if copy {
             ui.ctx().copy_text(full);
             self.message = "Path copied".into();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn reveal(&mut self, path: &Path) {
+        let revealed = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .status();
+        if !revealed.is_ok_and(|s| s.success()) {
+            self.error = Some(format!("Could not reveal {} in Finder.", path.display()));
         }
     }
     fn text_options(&mut self, ui: &mut egui::Ui) {
@@ -807,6 +855,7 @@ impl App {
             self.recent.record(file.path.clone());
         }
         self.message = "Saved".into();
+        self.browser.refresh();
         true
     }
     fn request(&mut self, action: Action, ctx: &egui::Context) {
@@ -1858,6 +1907,9 @@ impl App {
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "recent-files", &self.recent);
+        if self.browser.active {
+            eframe::set_value(storage, "folder-view", &self.browser.saved());
+        }
         eframe::set_value(
             storage,
             "display-preferences",
@@ -1964,6 +2016,10 @@ fn main() -> ExitCode {
             design::install_fonts(&cc.egui_ctx);
             let mut app = App::new(None, columns, read_only, preview);
             app.restore_recent(cc.storage);
+            app.browser.active = true;
+            if let Some(saved) = cc.storage.and_then(|s| eframe::get_value(s, "folder-view")) {
+                app.browser.restore(saved);
+            }
             if wrap_override {
                 app.columns = columns;
                 app.wrap = true;
@@ -2012,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_files_starts_collapsed_above_open_files() {
+    fn recent_files_starts_collapsed_below_open_files() {
         let ctx = egui::Context::default();
         let mut app = App::new(None, 72, false, false);
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md");
@@ -2021,7 +2077,7 @@ mod tests {
         let output = frame(&mut app, &ctx, vec![]);
         let recent = label_position(&output, "RECENT FILES").unwrap();
         let open = label_position(&output, "OPEN FILES").unwrap();
-        assert!(recent.y < open.y);
+        assert!(recent.y > open.y);
         assert!(label_position(&output, "README.md").is_none());
         click_label(&mut app, &ctx, "RECENT FILES");
         for _ in 0..15 {
@@ -2550,6 +2606,83 @@ mod tests {
         assert_eq!(app.document.text, "edited");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "copy only");
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_view_browses_and_opens_files() {
+        let dir = std::env::temp_dir().join(format!("txt-browse-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("outer/inner")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let root = dir.join("outer");
+        std::fs::write(root.join("inner/deep.txt"), "deep").unwrap();
+        std::fs::write(root.join("top.txt"), "top").unwrap();
+        std::fs::write(root.join("photo.png"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 72, false, false);
+        app.browser.active = true;
+        app.browser.go_to(root.clone());
+        // Folders load on another thread; also lets a double-click expire.
+        let wait = |app: &mut App, label: &str, present: bool| {
+            for _ in 0..30 {
+                frame(app, &ctx, vec![]);
+            }
+            for _ in 0..500 {
+                if label_position(&frame(app, &ctx, vec![]), label).is_some() == present {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{label} present: expected {present}");
+        };
+        wait(&mut app, "top.txt", true);
+        let output = frame(&mut app, &ctx, vec![]);
+        let y = |label| label_position(&output, label).unwrap().y;
+        assert!(y("OPEN FILES") < y("outer") && y("outer") < y("inner"));
+        assert!(y("inner") < y("photo.png") && y("photo.png") < y("top.txt"));
+        // One click on a file only selects it.
+        click_label(&mut app, &ctx, "top.txt");
+        assert!(app.document.file.is_none());
+        wait(&mut app, "top.txt", true);
+        // One click expands a folder, and another closes it.
+        click_label(&mut app, &ctx, "inner");
+        wait(&mut app, "deep.txt", true);
+        click_label(&mut app, &ctx, "inner");
+        wait(&mut app, "deep.txt", false);
+        // A double-click goes inside, where a double-click opens the file.
+        click_label(&mut app, &ctx, "inner");
+        click_label(&mut app, &ctx, "inner");
+        wait(&mut app, "top.txt", false);
+        wait(&mut app, "deep.txt", true);
+        click_label(&mut app, &ctx, "deep.txt");
+        click_label(&mut app, &ctx, "deep.txt");
+        assert_eq!(app.document.text, "deep");
+        // The title's menu leads back to the enclosing folder.
+        wait(&mut app, "deep.txt", true);
+        click_label(&mut app, &ctx, "inner");
+        click_label(&mut app, &ctx, "outer");
+        wait(&mut app, "top.txt", true);
+        // Images are not opened.
+        click_label(&mut app, &ctx, "photo.png");
+        click_label(&mut app, &ctx, "photo.png");
+        assert_eq!(app.document.text, "deep");
+        assert!(app.error.is_none());
+        // New files appear when the window regains focus.
+        std::fs::write(root.join("later.txt"), "").unwrap();
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+        wait(&mut app, "later.txt", true);
+        // A file deleted elsewhere is reported, not opened as a blank document.
+        std::fs::remove_file(root.join("top.txt")).unwrap();
+        click_label(&mut app, &ctx, "top.txt");
+        click_label(&mut app, &ctx, "top.txt");
+        assert!(app.error.take().unwrap().contains("no longer available"));
+        wait(&mut app, "top.txt", false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
