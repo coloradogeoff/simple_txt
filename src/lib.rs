@@ -80,7 +80,10 @@ impl FileState {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 use rustix::fs::{CWD, RenameFlags, renameat_with};
-                renameat_with(CWD, &self.path, CWD, &target, RenameFlags::NOREPLACE)?;
+                match renameat_with(CWD, &self.path, CWD, &target, RenameFlags::NOREPLACE) {
+                    Err(e) if unsupported(&e.into()) => rename_reserved(&self.path, &target)?,
+                    result => result?,
+                }
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
@@ -124,7 +127,7 @@ impl FileState {
                     file.set_permissions(m.permissions())?;
                 }
                 file.write_all(&bytes)?;
-                file.sync_all()
+                sync(&file)
             })();
             if let Err(e) = result {
                 let _ = fs::remove_file(&path);
@@ -170,7 +173,7 @@ impl FileState {
                 f.set_permissions(m.permissions())?;
             }
             f.write_all(&bytes)?;
-            f.sync_all()?;
+            sync(&f)?;
             fs::rename(&tmp, &self.path)
         })();
         if result.is_err() {
@@ -180,6 +183,36 @@ impl FileState {
         self.original = Some(bytes);
         Ok(())
     }
+}
+
+/// Whether the drive lacks an operation, as network drives often do.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unsupported(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOSYS]
+        .iter()
+        .any(|e| error.raw_os_error() == Some(e.raw_os_error()))
+}
+
+/// Flushes a file to disk. On macOS `sync_all` asks the drive to empty its own
+/// cache, which SMB shares refuse; an ordinary fsync is the most they offer.
+fn sync(file: &fs::File) -> io::Result<()> {
+    match file.sync_all() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Err(e) if unsupported(&e) => Ok(rustix::fs::fsync(file)?),
+        result => result,
+    }
+}
+
+/// Renames without replacing a file, where the drive cannot do so in one step.
+/// Creating the target first fails if it exists, so only our own empty
+/// placeholder is ever replaced.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_reserved(from: &Path, to: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).create_new(true).open(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
 }
 
 /// "notes.txt" becomes "notes copy.txt", then "notes copy 2.txt" and so on.
@@ -210,6 +243,52 @@ fn copy_name(path: &Path, number: usize) -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Set TXT_TEST_DIR to run this on another drive, such as a network share.
+    #[test]
+    fn save_rename_and_duplicate_work_on_this_drive() {
+        let base = std::env::var_os("TXT_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!(".txt-drive-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let (mut file, _) = FileState::load(&dir.join("a.txt")).unwrap();
+            file.save("one").unwrap();
+            file.save("two").unwrap();
+            fs::write(dir.join("taken.txt"), "keep").unwrap();
+            assert!(file.rename("taken.txt").is_err());
+            file.rename("b.txt").unwrap();
+            assert!(!dir.join("a.txt").exists());
+            let copy = file.duplicate("three", |_| false).unwrap();
+            let read = |path: &Path| fs::read_to_string(path).unwrap();
+            assert_eq!(read(&dir.join("b.txt")), "two");
+            assert_eq!(read(&copy.path), "three");
+            assert_eq!(read(&dir.join("taken.txt")), "keep");
+            // Nothing temporary is left behind.
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reserved_rename_never_replaces_a_file() {
+        let dir = std::env::temp_dir().join(format!("txt-reserved-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("from.txt"), dir.join("to.txt"));
+        fs::write(&from, "from").unwrap();
+        fs::write(&to, "to").unwrap();
+        assert!(rename_reserved(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"to");
+        assert_eq!(fs::read(&from).unwrap(), b"from");
+        fs::remove_file(&to).unwrap();
+        rename_reserved(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"from");
+        // A failed rename removes its placeholder.
+        assert!(rename_reserved(&from, &dir.join("gone.txt")).is_err());
+        assert!(!dir.join("gone.txt").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn duplicate_keeps_encoding_and_never_overwrites() {
         for (name, number, expected) in [
